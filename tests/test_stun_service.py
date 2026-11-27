@@ -1126,3 +1126,111 @@ def test_secondary_wan_requires_live_capability_before_mutation(tmp_path):
         "agentOnline": True, "agentCapabilities": ["relay.wanStun"], "agentWanIds": ["wan", "wan1"]}
     assert api.get("/api/stun").json["availableWanIds"] == ["wan", "wan1"]
     assert api.post("/api/stun", json=payload).status_code == 201
+
+
+def test_public_stun_status_separates_agent_presence_from_daemon_health(tmp_path):
+    hub = _hub(tmp_path)
+    service = StunService(hub, _Client())
+    hub.app.register_blueprint(create_stun_blueprint(hub, service))
+    api = hub.app.test_client()
+    now = int(time.time())
+    hub.agent_presence_snapshot = lambda router: {"agentOnline": False, "agentLastSeenAt": "old-heartbeat"}
+    hub.save_json(service.status_path, {"receivedEpoch": now, "status": {"ok": True, "relayDaemonHealthy": True}})
+    response = api.get("/api/stun").json
+    assert response["agentOnline"] is False
+    assert response["agentLastSeenAt"] == "old-heartbeat"
+    assert response["stunStatusFresh"] is True
+    assert response["relayDaemonHealthy"] is True
+
+    hub.agent_presence_snapshot = lambda router: {"agentOnline": True, "agentLastSeenAt": "live-heartbeat"}
+    hub.save_json(service.status_path, {"receivedEpoch": now, "status": {"ok": False, "relayDaemonHealthy": False, "error": "socket missing"}})
+    response = api.get("/api/stun").json
+    assert response["agentOnline"] is True
+    assert response["stunStatusFresh"] is False
+    assert response["relayDaemonHealthy"] is False
+    assert response["stunStatusError"] == "socket missing"
+
+    hub.save_json(service.status_path, {"receivedEpoch": now - 36, "status": {"ok": True}})
+    response = api.get("/api/stun").json
+    assert response["agentOnline"] is True
+    assert response["stunStatusFresh"] is False
+    assert response["stunStatusAgeSeconds"] == 36
+    assert response["relayDaemonHealthy"] is True
+
+
+def test_history_unknown_mapping_time_is_not_replaced_with_receive_time(tmp_path):
+    service = StunService(_hub(tmp_path), _Client())
+    service._remember_endpoint("stun-1", {"publicEndpoint": "203.0.113.9:20001"})
+    first = service._history()["stun-1"][0]
+    assert first["updatedAt"] is None
+    service._remember_endpoint("stun-1", {"publicEndpoint": "203.0.113.9:20001"})
+    assert service._history()["stun-1"][0]["updatedAt"] is None
+    service._remember_endpoint("stun-1", {"publicEndpoint": "203.0.113.9:20001", "mappingUpdatedAt": 123})
+    assert service._history()["stun-1"][0]["updatedAt"] == 123
+
+
+def test_legacy_primary_wan_blank_in_interface_is_compatible_but_secondary_is_not(tmp_path):
+    client = _Client()
+    service = StunService(_hub(tmp_path), client)
+    rule = service.clean_rule({"serviceType": "SSH", "targetType": "router_self", "targetPort": 22})
+    assert service.ensure_firewall(rule)["state"] == "ready"
+    client.rules[0]["inIface"] = ""
+    client.rpc_calls.clear()
+    assert service.ensure_firewall(rule)["state"] == "ready"
+    assert client.rpc_calls == []
+
+    secondary = service.clean_rule({"serviceType": "SSH", "targetType": "router_self", "targetPort": 22, "wanId": "wan1"}, rule)
+    client.rules[0]["inIface"] = ""
+    assert service.ensure_firewall(secondary)["state"] == "manual_change"
+    assert client.rpc_calls == []
+
+
+def test_firewall_read_only_metadata_does_not_change_controlled_fingerprint(tmp_path):
+    client = _Client()
+    service = StunService(_hub(tmp_path), client)
+    rule = service.clean_rule({"serviceType": "SSH", "targetType": "router_self", "targetPort": 22})
+    assert service.ensure_firewall(rule)["state"] == "ready"
+    before = service._firewall_bindings()[rule["id"]]["fingerprint"]
+    client.rules[0].update({"firmwareAddedMeta": {"counter": 3}, "lastUpdatedAt": 999})
+    client.rpc_calls.clear()
+    assert service.ensure_firewall(rule)["state"] == "ready"
+    assert service._firewall_bindings()[rule["id"]]["fingerprint"] == before
+    assert client.rpc_calls == []
+
+
+def test_unowned_native_mapping_is_reported_without_writes_or_adoption(tmp_path):
+    hub = _hub(tmp_path)
+    client = _Client()
+    service = StunService(hub, client)
+    rule = service.clean_rule({"serviceType": "HTTPS", "targetIpv4": "192.168.5.46", "targetPort": 443})
+    service._save_rules([rule])
+    client.native_rules.append({**service._expected_native_mapping(rule), "firmwareMeta": "read-only"})
+    before = copy.deepcopy(client.native_rules)
+
+    row = service.rows()[0]
+    assert row["nativeMappingState"] == "ready"
+    assert row["nativeMappingOwner"] == "untracked"
+    assert service._native_mapping_bindings() == {}
+    assert service.ensure_native_mapping(rule)["owner"] == "untracked"
+    service.remove_native_mapping(rule["id"])
+    assert client.native_rules == before
+    assert client.rpc_calls == []
+
+
+def test_wan_diagnostics_distinguish_unknown_and_mismatch_without_relaxing_verification(tmp_path):
+    hub, _, service, rule, _ = _running_rule(tmp_path, {
+        "serviceType": "SSH", "targetIpv4": "192.168.5.46", "targetPort": 22, "wanId": "wan1",
+    })
+    base = {"state": "mapped", "wanId": "wan1", "publicEndpoint": "203.0.113.9:12636", "mappingUpdatedAt": int(time.time())}
+    for runtime, expected in ((base, "unknown"), ({**base, "wanId": "wan", "egressVerification": "verified"}, "mismatch"), ({**base, "egressVerification": "verified"}, "verified")):
+        hub.save_json(service.status_path, {"status": {"rules": [{"rule": rule, "runtime": runtime}]}})
+        row = service.rows()[0]
+        assert row["wanDiagnostics"]["state"] == expected
+        assert row["actualState"] == ("mapped" if expected == "verified" else "error")
+
+
+def test_agent_reports_missing_relay_socket_as_degraded_stun_status():
+    source = (Path(__file__).parents[1] / "labrelay" / "src" / "agent.rs").read_text(encoding="utf-8")
+    assert 'degraded_stun_status(format!("Relay daemon socket is missing: {}", config.relay_socket))' in source
+    assert '"relayDaemonHealthy": false' in source
+    assert '"stunStatusFresh": false' in source

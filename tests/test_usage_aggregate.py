@@ -1097,6 +1097,14 @@ class TestComposeDeviceReport:
         )
         assert report["source"] == "relay", "a wedged DB must not blank the page"
 
+    def test_a_broken_store_without_relay_fallback_is_unavailable(self):
+        class Broken:
+            def report(self, macs, date, router):
+                raise sqlite3.OperationalError("database is locked")
+
+        with pytest.raises(RuntimeError, match="统计库暂不可用"):
+            compose_device_report(Broken(), [MAC_A], DAY, live=lambda: None)
+
     def test_macs_are_normalized_in_the_empty_report(self, store):
         report = compose_device_report(store, ["AA-BB-CC-DD-EE-FF"], DAY)
         assert report["macs"] == ["aa:bb:cc:dd:ee:ff"]
@@ -1157,11 +1165,9 @@ class TestRangeSeries:
         store.upsert_hourly([hourly(MAC_A, DAY, 20, 600)])
         assert "range" not in compose_device_report(store, [MAC_A], DAY)
 
-    def test_range_still_returns_a_full_window_without_a_store(self):
-        report = compose_device_report(None, [MAC_A], "2026-09-18", range_days=10)
-        assert report["source"] == "empty"
-        assert len(report["range"]["days"]) == 10
-        assert all(day["onlineMinutes"] == 0 for day in report["range"]["days"])
+    def test_range_without_a_store_is_unavailable_not_a_successful_empty_report(self):
+        with pytest.raises(RuntimeError, match="统计库暂不可用"):
+            compose_device_report(None, [MAC_A], "2026-09-18", range_days=10)
 
     def test_range_only_counts_the_requested_macs(self, store):
         store.upsert_hourly([
@@ -1186,9 +1192,9 @@ class TestRangeSeries:
         assert apps["微信"]["minutes"] == 15
         assert list(report["range"]["apps"])[0]["minutes"] >= list(report["range"]["apps"])[-1]["minutes"]
 
-    def test_range_apps_are_empty_without_a_store(self):
-        report = compose_device_report(None, [MAC_A], DAY, range_days=5)
-        assert report["range"]["apps"] == []
+    def test_range_apps_without_a_store_are_unavailable(self):
+        with pytest.raises(RuntimeError, match="统计库暂不可用"):
+            compose_device_report(None, [MAC_A], DAY, range_days=5)
 
     def test_daily_totals_rejects_a_broken_range(self, store):
         with pytest.raises(UsageAggregateError):
@@ -1876,16 +1882,16 @@ class TestGuardMembershipReconciliation:
         assert store.reconcile_guard_membership(ROUTER, "get_users", [device], None, 40)
         assert len(store.guard_devices(ROUTER)) == 1
 
-    def test_empty_snapshot_clears_membership_and_plans_but_not_history_or_other_router(self, store):
+    def test_empty_snapshot_cannot_clear_membership_plans_or_history(self, store):
         device = {"uid": UID, "macs": [MAC_A]}
         store.reconcile_guard_membership(ROUTER, "get_users", [device], None, 10)
         store.reconcile_guard_membership("other", "get_users", [device], None, 10)
         store.remember_guard_plans(ROUTER, UID, [{"id": "plan"}])
         store.insert_device_minutes([device_minutes_row(MAC_A, DAY, [bj_minute(DAY, 20)])])
         before = store.report([MAC_A], DAY)
-        assert store.reconcile_guard_membership(ROUTER, "get_users", [], None, 20)
-        assert store.guard_devices(ROUTER) == []
-        assert store.guard_plan_snapshot(ROUTER, UID) is None
+        assert not store.reconcile_guard_membership(ROUTER, "get_users", [], None, 20)
+        assert len(store.guard_devices(ROUTER)) == 1
+        assert store.guard_plan_snapshot(ROUTER, UID) is not None
         assert len(store.guard_devices("other")) == 1
         after = store.report([MAC_A], DAY)
         assert {k: v for k, v in after.items() if k != "generatedAt"} == {k: v for k, v in before.items() if k != "generatedAt"}

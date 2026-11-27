@@ -3661,7 +3661,7 @@ def _official_account_global_response(router: str, details: Dict[str, Any]) -> D
         sync_state = "unauthorized"
     elif authorized and matched:
         sync_state = "synced"
-    elif code in {"official_connection_pending", "official_unavailable"}:
+    elif code in {"official_connection_pending", "official_unavailable", "official_router_identity_unknown"}:
         sync_state = "checking"
     elif code or authorized:
         sync_state = "failed"
@@ -3689,10 +3689,10 @@ def _official_account_global_response(router: str, details: Dict[str, Any]) -> D
         "ok": bool(details.get("ok", True)),
         "account": str(details.get("account") or ""),
         "authorized": authorized,
-        "state": "authorized" if matched else "partial" if authorized else "checking" if sync_state == "checking" else "unauthorized",
+        "state": "authorized" if matched else "checking" if sync_state == "checking" else "partial" if authorized else "unauthorized",
         "projectCount": 1 if matched else 0,
         "matchedRouterCount": 1 if matched else 0,
-        "hubAuthorization": "synced" if matched else "partial" if authorized else "failed" if sync_state == "failed" else "offline" if not serial else "unauthorized",
+        "hubAuthorization": "synced" if matched else "offline" if code == "official_router_identity_unknown" else "partial" if authorized else "failed" if sync_state == "failed" else "offline" if not serial else "unauthorized",
         "routers": [row],
     }
     expiry = details.get("expireTime")
@@ -3855,9 +3855,9 @@ def _child_guard_overview_payload(router: Optional[str] = None,
 
     key = _child_guard_router_key(router)
     store = _usage_aggregate_store()
-    rows = devices if devices is not None else (
-        (store.guard_devices(key) if store is not None else [])
-    )
+    if store is None and devices is None:
+        raise RuntimeError("儿童上网统计库暂不可用")
+    rows = devices if devices is not None else store.guard_devices(key)
     overview = build_guard_overview(store, router=key, devices=rows,
                                     presence=_child_guard_presence_by_mac())
     master = store.guard_master(key) if store is not None else None
@@ -3922,7 +3922,11 @@ def api_child_guard_overview():
     if not check_read_token():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     router = _child_guard_router()
-    payload = _child_guard_overview_payload(router)
+    try:
+        payload = _child_guard_overview_payload(router)
+    except RuntimeError:
+        return jsonify({"ok": False, "errorCode": "usage_store_unavailable",
+                        "error": "儿童上网统计暂不可用，请稍后重试"}), 503
     payload.update({"ok": True, "router": router})
     _child_guard_warm_plan_cache(router, payload)
     return jsonify(payload)
@@ -3998,9 +4002,13 @@ def api_child_guard_usage_report(uid: str):
     # 没有 live 回调：页面读取不参与统计，等路由器只会让用户看到迟到的数字。
     store = _usage_aggregate_store()
     router_key_name = child_guard_router_alias(router) or "router"
-    payload = compose_device_report(
-        store, macs, date, router=router_key_name, range_days=days,
-    )
+    try:
+        payload = compose_device_report(
+            store, macs, date, router=router_key_name, range_days=days,
+        )
+    except RuntimeError:
+        return jsonify({"ok": False, "errorCode": "usage_store_unavailable",
+                        "error": "儿童上网统计暂不可用，请稍后重试"}), 503
     # 每日时长限额（0 = 没配）。App 只在大于 0 时把它当分母，否则用 8 小时参考值。
     limit_minutes = 0
     if store is not None:

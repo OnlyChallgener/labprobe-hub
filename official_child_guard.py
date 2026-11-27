@@ -514,9 +514,16 @@ class OfficialGuardCoordinator:
                 raise OfficialGuardError("official_auth_required", "官方账号授权已失效，请重新绑定")
             return binding
 
+    def _current_serial(self, router: str) -> str:
+        try:
+            return normalize_serial(self.identity(router))
+        except Exception as error:
+            raise OfficialGuardError("official_router_identity_unknown",
+                "暂时无法读取路由器 SN，保留上次绑定；守护更改暂不可用") from error
+
     def binding(self, router: str) -> dict:
         binding = self._raw_binding(router)
-        serial = normalize_serial(self.identity(router))
+        serial = self._current_serial(router)
         if not serial or normalize_serial(binding.get("serial")) != serial:
             raise OfficialGuardError("official_router_mismatch", "当前路由器与官方授权不匹配，未执行更改")
         expiry = self._binding_expiry(binding)
@@ -572,7 +579,7 @@ class OfficialGuardCoordinator:
         if set(binding) - BINDING_FIELDS - {"authGeneration"}:
             raise OfficialGuardError("invalid_request", "绑定包含不支持的字段，仅接受 APP 确认的元数据")
         with self._router_barrier(router):
-            serial = normalize_serial(self.identity(router))
+            serial = self._current_serial(router)
             if not serial or normalize_serial(binding.get("serial")) != serial:
                 raise OfficialGuardError("official_router_mismatch", "绑定 SN 与本机身份不匹配")
             project_id = str(binding.get("projectId") or "").strip()
@@ -626,7 +633,15 @@ class OfficialGuardCoordinator:
 
     def _authorization_status(self, router: str, verify: bool) -> dict:
         # verify is accepted for API compatibility but is deliberately local-only.
-        serial = normalize_serial(self.identity(router))
+        serial = ""
+        identity_unknown = False
+        try:
+            serial = self._current_serial(router)
+            identity_unknown = not serial
+        except OfficialGuardError as error:
+            if error.code != "official_router_identity_unknown":
+                raise
+            identity_unknown = True
         result = {"ok": True, "router": router, "authorized": False, "account": "",
             "accountFingerprint": "", "projectId": None, "projectName": "", "serial": serial,
             "expireTime": None, "verifiedAt": None, "cloudVerified": False, "routerVerified": False}
@@ -637,14 +652,21 @@ class OfficialGuardCoordinator:
                 projectId=value.get("projectId"), projectName=str(value.get("projectName") or ""),
                 expireTime=expire_time_ms(value.get("expireTime")), verifiedAt=value.get("verifiedAt"),
                 bindingVersion=value.get("bindingVersion"), cloudVerified=True)
-            if not serial or normalize_serial(value.get("serial")) != serial:
+            last_known_serial = normalize_serial(value.get("serial"))
+            if identity_unknown:
+                if not last_known_serial:
+                    raise OfficialGuardError("official_router_mismatch", "Binding SN does not match this router")
+                result.update(serial=last_known_serial, errorCode="official_router_identity_unknown",
+                    error="暂时无法读取路由器 SN，保留上次绑定；守护更改暂不可用")
+            elif normalize_serial(value.get("serial")) != serial:
                 raise OfficialGuardError("official_router_mismatch", "Binding SN does not match this router")
             version = value.get("bindingVersion")
             if isinstance(version, bool) or not isinstance(version, int) or version <= 0:
                 raise OfficialGuardError("invalid_request", "bindingVersion must be a positive integer")
             if not str(value.get("projectId") or "").strip():
                 raise OfficialGuardError("invalid_request", "projectId is required")
-            result["routerVerified"] = True
+            if not identity_unknown:
+                result["routerVerified"] = True
             expiry = result["expireTime"]
             if expiry is None:
                 raise OfficialGuardError("official_expiry_unknown", "Official account expiry is unknown")
@@ -775,7 +797,7 @@ class OfficialGuardCoordinator:
                            error="官方账号授权已变化，旧守护操作已停止")
                 atomic_json(self.ops_path, self.ops)
                 raise OfficialGuardError("official_auth_changed", "官方账号授权已变化，旧守护操作已停止")
-        serial = normalize_serial(self.identity(row["router"]))
+        serial = self._current_serial(row["router"])
         if not serial or normalize_serial(binding.get("serial")) != serial:
             raise OfficialGuardError("official_router_mismatch", "当前路由器与官方授权不匹配，未执行更改")
         expiry = self._binding_expiry(binding)

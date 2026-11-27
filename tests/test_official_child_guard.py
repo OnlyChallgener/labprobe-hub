@@ -152,6 +152,29 @@ def test_authorization_verify_is_local_and_reports_binding_version(monkeypatch, 
     assert status["errorCode"] == "official_router_mismatch"
 
 
+def test_temporary_identity_failure_preserves_binding_and_fails_writes_closed(monkeypatch, tmp_path):
+    coordinator, store = prepare(monkeypatch, tmp_path)
+    before = coordinator._raw_binding("BE72")
+
+    def unavailable(_router):
+        raise RuntimeError("temporary SN read failure")
+
+    coordinator.identity = unavailable
+    status = coordinator.authorization_status("BE72", verify=True)
+    assert status["authorized"] is True
+    assert status["serial"] == "SN72"
+    assert status["projectId"] == "p72"
+    assert status["routerVerified"] is False
+    assert status["errorCode"] == "official_router_identity_unknown"
+    assert coordinator._raw_binding("BE72") == before
+
+    with pytest.raises(OfficialGuardError) as error:
+        coordinator.submit("BE72", "add_device", payload())
+    assert error.value.code == "official_router_identity_unknown"
+    assert store.take("BE72") == []
+    assert coordinator._raw_binding("BE72") == before
+
+
 def test_connect_refresh_and_logout_never_claim_cloud_revocation(monkeypatch, tmp_path):
     coordinator, _ = prepare(monkeypatch, tmp_path)
     with pytest.raises(OfficialGuardError) as error:
@@ -333,6 +356,30 @@ def test_official_account_routes_bind_get_delete_and_reject_login(monkeypatch, t
     assert deleted.status_code == 200 and not deleted.get_json()["authorized"]
     assert deleted.get_json()["remoteRevocation"] == "app-managed/confirmed-by-app"
     assert store.take("BE72") == []
+
+
+def test_official_account_route_reports_identity_failure_as_checking_offline(monkeypatch, tmp_path):
+    import hub
+    coordinator, _ = prepare(monkeypatch, tmp_path)
+    monkeypatch.setattr(hub, "OFFICIAL_CHILD_GUARD", coordinator)
+    monkeypatch.setattr(hub, "primary_router_name", lambda: "BE72")
+    monkeypatch.setattr(hub, "_official_account_management_auth", lambda: True)
+    def unavailable(_router):
+        raise RuntimeError("SN unavailable")
+
+    coordinator.identity = unavailable
+    client = hub.app.test_client()
+
+    response = client.get("/api/official-account?verify=1")
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["authorized"] is True
+    assert body["state"] == "checking"
+    assert body["hubAuthorization"] == "offline"
+    assert body["serial"] == "SN72"
+    assert body["routers"][0]["syncState"] == "checking"
+    assert body["routers"][0]["authorized"] is True
 
 
 def test_single_router_official_management_rejects_hook_token(monkeypatch):
@@ -631,4 +678,6 @@ def test_hook_dashboard_serial_is_not_cached_or_used_for_authorization(monkeypat
     assert coordinator._raw_binding("BE72")["serial"] == "SN72"
     monkeypatch.setattr(hub, "_official_child_guard_live_serial", lambda: "")
     offline = coordinator.authorization_status("BE72")
-    assert not offline["authorized"] and not offline["routerVerified"]
+    assert offline["authorized"] and not offline["routerVerified"]
+    assert offline["serial"] == "SN72"
+    assert offline["errorCode"] == "official_router_identity_unknown"

@@ -657,6 +657,23 @@ def test_gateway_unknown_serial_and_binding_mismatch_are_not_matched(tmp_path, m
     assert result["routers"][1]["syncState"] == "failed" and not result["routers"][1]["matched"]
 
 
+def test_gateway_temporary_identity_failure_keeps_authorization_checking_offline(tmp_path, monkeypatch):
+    config = gateway.load_gateway_config(_config(tmp_path)[0], SECRETS)
+    def reply(router, method, body=None):
+        value = _official_reply(router, matched=False)[1]
+        value.update(errorCode="official_router_identity_unknown", routerVerified=False)
+        return True, value
+    monkeypatch.setattr(gateway, "_worker_official_call", reply)
+
+    result = gateway.aggregate_official_account(config, "GET")
+
+    assert result["state"] == "checking"
+    assert result["hubAuthorization"] == "offline"
+    assert result["routers"][0]["syncState"] == "checking"
+    assert result["routers"][0]["authorized"] is True
+    assert result["routers"][0]["serialNumber"] == "SN1"
+
+
 def test_gateway_conflicting_accounts_are_reported_and_counts_are_unique(tmp_path, monkeypatch):
     config = gateway.load_gateway_config(_config(tmp_path)[0], SECRETS)
     def reply(router, method, body=None):

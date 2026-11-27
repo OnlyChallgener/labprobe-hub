@@ -763,6 +763,7 @@ impl Manager {
         });
         json!({
             "ok": true,
+            "relayDaemonHealthy": true,
             "version": VERSION,
             "updatedAt": now_epoch(),
             "portRange": {"min": self.port_min, "max": self.port_max},

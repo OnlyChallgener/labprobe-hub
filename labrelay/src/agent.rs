@@ -2791,20 +2791,66 @@ async fn sync_stun(client: &Client, config: &AgentConfig, state: &mut AgentState
         .await?;
         state.last_command_at = now_epoch();
     }
-    if Path::new(&config.relay_socket).exists() {
-        let relay = ctl_request(
+    let relay = if Path::new(&config.relay_socket).exists() {
+        match ctl_request(
             Path::new(&config.relay_socket),
             &json!({"action":"status", "scope":"stun"}),
-        )?;
-        post_json(
-            client,
-            config,
-            &format!("/api/router/stun/status?router={}", router),
-            &relay,
-        )
-        .await?;
+        ) {
+            Ok(mut value) => {
+                value["relayDaemonHealthy"] = Value::Bool(true);
+                value
+            }
+            Err(error) => degraded_stun_status(format!("Relay daemon status failed: {error}")),
+        }
+    } else {
+        degraded_stun_status(format!(
+            "Relay daemon socket is missing: {}",
+            config.relay_socket
+        ))
+    };
+    let healthy = relay.get("relayDaemonHealthy").and_then(Value::as_bool) == Some(true);
+    post_json(
+        client,
+        config,
+        &format!("/api/router/stun/status?router={}", router),
+        &relay,
+    )
+    .await?;
+    if !healthy {
+        bail!(
+            "{}",
+            relay
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Relay daemon is unavailable")
+        );
     }
     Ok(())
+}
+
+fn degraded_stun_status(error: String) -> Value {
+    json!({
+        "ok": false,
+        "relayDaemonHealthy": false,
+        "stunStatusFresh": false,
+        "error": error,
+        "rules": [],
+    })
+}
+
+#[cfg(test)]
+mod stun_status_tests {
+    use super::*;
+
+    #[test]
+    fn missing_daemon_is_explicit_and_never_looks_like_an_empty_healthy_snapshot() {
+        let status = degraded_stun_status("socket missing".into());
+        assert_eq!(status["ok"], false);
+        assert_eq!(status["relayDaemonHealthy"], false);
+        assert_eq!(status["stunStatusFresh"], false);
+        assert_eq!(status["rules"], json!([]));
+        assert_eq!(status["error"], "socket missing");
+    }
 }
 
 async fn sync_wireguard(

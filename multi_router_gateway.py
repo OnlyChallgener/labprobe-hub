@@ -650,6 +650,8 @@ def aggregate_official_account(config: dict, method: str, body: dict | None = No
             sync_state, code = "offline", "worker_offline"
         elif not serial:
             sync_state, code = "offline", "router_serial_unknown"
+        elif code == "official_router_identity_unknown":
+            sync_state = "checking"
         elif value.get("ok") is False or not authorized:
             sync_state, code = ("unauthorized" if code in {"official_auth_required", "official_token_expired"} else "failed"), code or "official_sync_failed"
         elif not matched:
@@ -670,8 +672,9 @@ def aggregate_official_account(config: dict, method: str, body: dict | None = No
     expiries = [value["expireTime"] for row, (_, value) in zip(rows, replies) if row["matched"] and isinstance(value.get("expireTime"), int)]
     all_synced = bool(rows) and all(row["syncState"] == "synced" for row in rows)
     conflict = len(fingerprints) > 1
-    state = "conflict" if conflict else "authorized" if serials and all_synced else "partial" if serials else "checking" if any(row["syncState"] in {"offline", "failed"} for row in rows) else "unauthorized"
-    hub = "partial" if conflict else "synced" if all_synced else "partial" if serials else "offline" if any(row["syncState"] == "offline" for row in rows) else "failed" if any(row["syncState"] in {"failed", "checking"} for row in rows) else "unauthorized"
+    identity_pending = any(row.get("errorCode") == "official_router_identity_unknown" for row in rows)
+    state = "conflict" if conflict else "checking" if identity_pending else "authorized" if serials and all_synced else "partial" if serials else "checking" if any(row["syncState"] in {"offline", "failed"} for row in rows) else "unauthorized"
+    hub = "partial" if conflict else "offline" if identity_pending else "synced" if all_synced else "partial" if serials else "offline" if any(row["syncState"] == "offline" for row in rows) else "failed" if any(row["syncState"] in {"failed", "checking"} for row in rows) else "unauthorized"
     if method == "DELETE":
         confirmed = sum(row["localCleared"] is True for row in rows)
         all_confirmed = bool(rows) and confirmed == len(rows)

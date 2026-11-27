@@ -136,7 +136,7 @@ pub struct WireGuardPeerDesired {
     pub persistent_keepalive_seconds: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WireGuardServerDesired {
     #[serde(default = "default_interface_name")]
@@ -639,6 +639,9 @@ pub fn validate_server_desired(config: &WireGuardServerDesired) -> Result<()> {
         {
             bail!("STUN endpoint profile requires an enabled UDP router-native mapping to the fixed WireGuard port");
         }
+        if profile.endpoint_source != "manual" {
+            normalize_wg_wan_zone(&profile.wan_id)?;
+        }
     }
     let mut peer_ids = std::collections::BTreeSet::new();
     let mut peer_keys = std::collections::BTreeSet::new();
@@ -766,18 +769,28 @@ fn ensure_interface(ip_tool: &str, interface_name: &str) -> Result<()> {
 /// Apply the desired server through the kernel Generic Netlink backend.  This
 /// does not invoke `wg` and therefore works on the BE72 firmware where the
 /// kernel module exists but wireguard-tools is absent.
+/// Only enabled automatic profiles using direct WAN ingress need a Relay
+/// firewall allowance. STUN profiles are admitted by their router-native map.
+fn direct_wg_wan_zones(config: &WireGuardServerDesired) -> Result<Vec<String>> {
+    let mut zones = Vec::new();
+    for profile in &config.endpoint_profiles {
+        if !profile.enabled || profile.endpoint_source != "ddns" {
+            continue;
+        }
+        let zone = normalize_wg_wan_zone(&profile.wan_id)?;
+        if !zones.contains(&zone) {
+            zones.push(zone);
+        }
+    }
+    Ok(zones)
+}
+
 #[cfg(target_os = "linux")]
 pub fn apply_server(config: &WireGuardServerDesired) -> Result<WireGuardApplyResult> {
     validate_server_desired(config)?;
-    let mut wan_zones = vec!["wan".to_string()];
-    for profile in &config.endpoint_profiles {
-        let zone = normalize_wg_wan_zone(&profile.wan_id);
-        if !wan_zones.contains(&zone) {
-            wan_zones.push(zone);
-        }
-    }
-    for zone in wan_zones {
-        let _ = ensure_openwrt_wg_zone(config.listen_port, &zone);
+    for zone in direct_wg_wan_zones(config)? {
+        ensure_openwrt_wg_zone(config.listen_port, &zone)
+            .with_context(|| format!("configure OpenWrt WireGuard firewall for {zone}"))?;
     }
     let ip = find_tool("ip")
         .ok_or_else(|| anyhow::anyhow!("ip tool is required to create the WireGuard interface"))?;
@@ -939,24 +952,46 @@ fn kernel_support_status(wg_tool: &Option<String>) -> (bool, Vec<String>) {
 /// Parse `uci show firewall` or `/etc/config/firewall` output to check if a
 /// zone named `wg` associated with network `labwg0` is already configured.
 pub fn parse_uci_firewall_has_wg_zone(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    let has_wg_name = lower.contains("name='wg'")
-        || lower.contains("name=\"wg\"")
-        || lower.contains("name 'wg'")
-        || lower.contains("name \"wg\"")
-        || lower.contains("name='labprobe_wg'")
-        || lower.contains("name=\"labprobe_wg\"")
-        || lower.contains("name 'labprobe_wg'")
-        || lower.contains("name \"labprobe_wg\"");
-    let has_wg_net = lower.contains("network='labwg0'")
-        || lower.contains("network=\"labwg0\"")
-        || lower.contains("network 'labwg0'")
-        || lower.contains("network \"labwg0\"")
-        || lower.contains("device='labwg0'")
-        || lower.contains("device=\"labwg0\"")
-        || lower.contains("device 'labwg0'")
-        || lower.contains("device \"labwg0\"");
-    has_wg_name || has_wg_net
+    parse_uci_firewall_sections(raw)
+        .iter()
+        .any(|(kind, options)| {
+            kind == "zone"
+                && matches!(
+                    options.get("name").map(String::as_str),
+                    Some("wg" | "labprobe_wg")
+                )
+                && matches!(
+                    options
+                        .get("network")
+                        .or_else(|| options.get("device"))
+                        .map(String::as_str),
+                    Some("labwg0")
+                )
+        })
+}
+
+fn parse_uci_firewall_sections(
+    raw: &str,
+) -> Vec<(String, std::collections::BTreeMap<String, String>)> {
+    let mut sections: Vec<(String, std::collections::BTreeMap<String, String>)> = Vec::new();
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value
+            .trim()
+            .trim_matches(|quote| quote == '\'' || quote == '"')
+            .to_ascii_lowercase();
+        if key.matches('.').count() == 1 {
+            sections.push((value, std::collections::BTreeMap::new()));
+        } else if let Some(option) = key.rsplit_once('.').map(|(_, option)| option) {
+            if let Some((_, options)) = sections.last_mut() {
+                options.insert(option.to_string(), value);
+            }
+        }
+    }
+    sections
 }
 
 /// Parse `uci show firewall` or `/etc/config/firewall` output to check if a
@@ -990,7 +1025,9 @@ pub fn parse_uci_firewall_has_wg_wan_forwarding(raw: &str, wan_zone: &str) -> bo
         || lower.contains("src=\"labprobe_wg\"")
         || lower.contains("src 'labprobe_wg'")
         || lower.contains("src \"labprobe_wg\"");
-    let zone = normalize_wg_wan_zone(wan_zone);
+    let Ok(zone) = normalize_wg_wan_zone(wan_zone) else {
+        return false;
+    };
     let has_dest_wan = ["'", "\"", " ", ""]
         .iter()
         .any(|quote| lower.contains(&format!("dest={quote}{zone}{quote}")));
@@ -1007,7 +1044,9 @@ pub fn parse_uci_firewall_has_wg_inbound_rule(raw: &str, port: u16, wan_zone: &s
         || lower.contains(&format!("dest_port '{port_str}'"))
         || lower.contains(&format!("dest_port \"{port_str}\""))
         || lower.contains(&format!("dest_port={port_str}"));
-    let zone = normalize_wg_wan_zone(wan_zone);
+    let Ok(zone) = normalize_wg_wan_zone(wan_zone) else {
+        return false;
+    };
     let has_src_wan = ["'", "\"", " ", ""]
         .iter()
         .any(|quote| lower.contains(&format!("src={quote}{zone}{quote}")));
@@ -1019,17 +1058,20 @@ pub fn parse_uci_firewall_has_wg_inbound_rule(raw: &str, port: u16, wan_zone: &s
     has_port && has_src_wan && has_proto_udp
 }
 
-fn normalize_wg_wan_zone(value: &str) -> String {
+fn normalize_wg_wan_zone(value: &str) -> Result<String> {
     let zone = value.trim().to_ascii_lowercase();
-    if !zone.is_empty()
-        && zone.len() <= 32
+    if zone.is_empty() {
+        // Profiles written before WAN binding belonged to the primary WAN.
+        return Ok("wan".to_string());
+    }
+    if zone.len() <= 32
         && zone
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
     {
-        zone
+        Ok(zone)
     } else {
-        "wan".to_string()
+        bail!("invalid WireGuard WAN zone {value:?}")
     }
 }
 
@@ -1039,9 +1081,26 @@ pub fn ensure_openwrt_wg_zone(listen_port: u16, wan_zone: &str) -> Result<()> {
     let Some(uci) = find_tool("uci") else {
         return Ok(());
     };
+    let firewall_init = find_tool("/etc/init.d/firewall");
+    ensure_openwrt_wg_zone_with(
+        &uci,
+        listen_port,
+        wan_zone,
+        firewall_init.as_deref(),
+        &mut |program, args| run_capture(program, args),
+    )
+}
+
+fn ensure_openwrt_wg_zone_with(
+    uci: &str,
+    listen_port: u16,
+    wan_zone: &str,
+    firewall_init: Option<&str>,
+    run: &mut dyn FnMut(&str, &[&str]) -> Result<String>,
+) -> Result<()> {
     let port = if listen_port > 0 { listen_port } else { 51820 };
-    let wan_zone = normalize_wg_wan_zone(wan_zone);
-    let firewall_text = run_capture(&uci, &["show", "firewall"]).unwrap_or_default();
+    let wan_zone = normalize_wg_wan_zone(wan_zone)?;
+    let firewall_text = run(uci, &["show", "firewall"])?;
     let has_zone = parse_uci_firewall_has_wg_zone(&firewall_text);
     let has_forwarding = parse_uci_firewall_has_wg_forwarding(&firewall_text);
     let has_wan_forwarding = parse_uci_firewall_has_wg_wan_forwarding(&firewall_text, &wan_zone);
@@ -1053,60 +1112,57 @@ pub fn ensure_openwrt_wg_zone(listen_port: u16, wan_zone: &str) -> Result<()> {
 
     let mut changed = false;
     if !has_zone {
-        let _ = run_capture(&uci, &["add", "firewall", "zone"]);
-        let _ = run_capture(&uci, &["set", "firewall.@zone[-1].name=wg"]);
-        let _ = run_capture(&uci, &["set", "firewall.@zone[-1].network=labwg0"]);
-        let _ = run_capture(&uci, &["set", "firewall.@zone[-1].device=labwg0"]);
-        let _ = run_capture(&uci, &["set", "firewall.@zone[-1].masq=1"]);
-        let _ = run_capture(&uci, &["set", "firewall.@zone[-1].input=ACCEPT"]);
-        let _ = run_capture(&uci, &["set", "firewall.@zone[-1].output=ACCEPT"]);
-        let _ = run_capture(&uci, &["set", "firewall.@zone[-1].forward=ACCEPT"]);
+        run(uci, &["add", "firewall", "zone"])?;
+        run(uci, &["set", "firewall.@zone[-1].name=wg"])?;
+        run(uci, &["set", "firewall.@zone[-1].network=labwg0"])?;
+        run(uci, &["set", "firewall.@zone[-1].device=labwg0"])?;
+        run(uci, &["set", "firewall.@zone[-1].masq=1"])?;
+        run(uci, &["set", "firewall.@zone[-1].input=ACCEPT"])?;
+        run(uci, &["set", "firewall.@zone[-1].output=ACCEPT"])?;
+        run(uci, &["set", "firewall.@zone[-1].forward=ACCEPT"])?;
         changed = true;
     }
 
     if !has_forwarding {
-        let _ = run_capture(&uci, &["add", "firewall", "forwarding"]);
-        let _ = run_capture(&uci, &["set", "firewall.@forwarding[-1].src=wg"]);
-        let _ = run_capture(&uci, &["set", "firewall.@forwarding[-1].dest=lan"]);
+        run(uci, &["add", "firewall", "forwarding"])?;
+        run(uci, &["set", "firewall.@forwarding[-1].src=wg"])?;
+        run(uci, &["set", "firewall.@forwarding[-1].dest=lan"])?;
         changed = true;
     }
 
     if !has_wan_forwarding {
-        let _ = run_capture(&uci, &["add", "firewall", "forwarding"]);
-        let _ = run_capture(&uci, &["set", "firewall.@forwarding[-1].src=wg"]);
-        let _ = run_capture(
-            &uci,
+        run(uci, &["add", "firewall", "forwarding"])?;
+        run(uci, &["set", "firewall.@forwarding[-1].src=wg"])?;
+        run(
+            uci,
             &["set", &format!("firewall.@forwarding[-1].dest={wan_zone}")],
-        );
+        )?;
         changed = true;
     }
 
     if !has_inbound {
-        let _ = run_capture(&uci, &["add", "firewall", "rule"]);
-        let _ = run_capture(
-            &uci,
+        run(uci, &["add", "firewall", "rule"])?;
+        run(
+            uci,
             &[
                 "set",
                 &format!("firewall.@rule[-1].name=Allow-WireGuard-Inbound-{wan_zone}"),
             ],
-        );
-        let _ = run_capture(
-            &uci,
-            &["set", &format!("firewall.@rule[-1].src={wan_zone}")],
-        );
-        let _ = run_capture(&uci, &["set", "firewall.@rule[-1].proto=udp"]);
-        let _ = run_capture(
-            &uci,
+        )?;
+        run(uci, &["set", &format!("firewall.@rule[-1].src={wan_zone}")])?;
+        run(uci, &["set", "firewall.@rule[-1].proto=udp"])?;
+        run(
+            uci,
             &["set", &format!("firewall.@rule[-1].dest_port={port}")],
-        );
-        let _ = run_capture(&uci, &["set", "firewall.@rule[-1].target=ACCEPT"]);
+        )?;
+        run(uci, &["set", "firewall.@rule[-1].target=ACCEPT"])?;
         changed = true;
     }
 
     if changed {
-        let _ = run_capture(&uci, &["commit", "firewall"]);
-        if let Some(fw_init) = find_tool("/etc/init.d/firewall") {
-            let _ = run_capture(&fw_init, &["reload"]);
+        run(uci, &["commit", "firewall"])?;
+        if let Some(fw_init) = firewall_init {
+            run(fw_init, &["reload"])?;
         }
     }
     Ok(())
@@ -1867,6 +1923,88 @@ firewall.cfg02.target='ACCEPT'
         assert!(!parse_uci_firewall_has_wg_inbound_rule(raw, 40000, "wan"));
         assert!(!parse_uci_firewall_has_wg_wan_forwarding(raw, "wan1"));
         assert!(!parse_uci_firewall_has_wg_inbound_rule(raw, 51820, "wan1"));
+    }
+
+    #[test]
+    fn zone_name_and_interface_must_belong_to_the_same_section() {
+        let separate = "\
+firewall.cfg01=zone
+firewall.cfg01.name='wg'
+firewall.cfg02=zone
+firewall.cfg02.network='labwg0'
+";
+        assert!(!parse_uci_firewall_has_wg_zone(separate));
+        let same = "\
+firewall.cfg01=zone
+firewall.cfg01.name='wg'
+firewall.cfg01.network='labwg0'
+";
+        assert!(parse_uci_firewall_has_wg_zone(same));
+    }
+
+    #[test]
+    fn direct_ingress_excludes_stun_disabled_and_manual_profiles() {
+        let config = WireGuardServerDesired {
+            endpoint_profiles: vec![
+                WireGuardEndpointProfile {
+                    id: "ddns".into(),
+                    endpoint_source: "ddns".into(),
+                    enabled: true,
+                    wan_id: "wan1".into(),
+                    ..Default::default()
+                },
+                WireGuardEndpointProfile {
+                    id: "stun".into(),
+                    endpoint_source: "stun".into(),
+                    enabled: true,
+                    wan_id: "wan2".into(),
+                    ..Default::default()
+                },
+                WireGuardEndpointProfile {
+                    id: "off".into(),
+                    endpoint_source: "ddns".into(),
+                    enabled: false,
+                    wan_id: "wan3".into(),
+                    ..Default::default()
+                },
+                WireGuardEndpointProfile {
+                    id: "manual".into(),
+                    endpoint_source: "manual".into(),
+                    enabled: true,
+                    wan_id: "wan4".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(direct_wg_wan_zones(&config).unwrap(), vec!["wan1"]);
+    }
+
+    #[test]
+    fn invalid_direct_wan_is_an_error_not_a_primary_wan_fallback() {
+        let config = WireGuardServerDesired {
+            endpoint_profiles: vec![WireGuardEndpointProfile {
+                id: "ddns".into(),
+                endpoint_source: "ddns".into(),
+                enabled: true,
+                wan_id: "wan1; reload".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(direct_wg_wan_zones(&config).is_err());
+    }
+
+    #[test]
+    fn uci_write_failure_is_returned_instead_of_silently_ignored() {
+        let mut run = |program: &str, args: &[&str]| -> Result<String> {
+            if program == "uci" && args.first() == Some(&"set") {
+                bail!("injected uci set failure")
+            }
+            Ok(String::new())
+        };
+        let error = ensure_openwrt_wg_zone_with("uci", 51820, "wan1", None, &mut run).unwrap_err();
+        assert!(error.to_string().contains("injected uci set failure"));
     }
 
     #[test]
