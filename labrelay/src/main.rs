@@ -25,7 +25,6 @@ mod child_guard;
 mod ddns_address;
 mod minute_stats;
 mod rdpi;
-mod speedtest;
 mod tcp_session_test;
 mod usage_stats;
 mod wan;
@@ -267,7 +266,6 @@ struct Manager {
     runtimes: Arc<Mutex<HashMap<String, RuntimeHandle>>>,
     operation_lock: Arc<Mutex<()>>,
     tcp_session_tests: tcp_session_test::TcpSessionTestManager,
-    speed_tests: speedtest::SpeedTestManager,
     last_status: Arc<RwLock<HashMap<String, RuntimeSnapshot>>>,
     config_path: PathBuf,
     state_path: PathBuf,
@@ -298,7 +296,6 @@ impl Manager {
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             operation_lock: Arc::new(Mutex::new(())),
             tcp_session_tests: tcp_session_test::TcpSessionTestManager::new(),
-            speed_tests: speedtest::SpeedTestManager::new(),
             last_status: Arc::new(RwLock::new(HashMap::new())),
             config_path,
             state_path,
@@ -2417,15 +2414,9 @@ async fn handle_command_fixed(manager: Manager, raw: &str) -> Value {
         }
         "tcp_session_status" => Ok(manager.tcp_session_tests.status().await),
         "tcp_session_capability" => Ok(manager.tcp_session_tests.capability().await),
-        "speedtest_start" => manager.speed_tests.start(&v).await,
-        "speedtest_cancel" => {
-            manager
-                .speed_tests
-                .cancel(v.get("taskId").and_then(Value::as_str).unwrap_or(""))
-                .await
+        "speedtest_start" | "speedtest_cancel" | "speedtest_status" | "speedtest_capability" => {
+            Ok(json!({"ok": false, "error": "speedtest_retired", "message": "自建路由器测速已停用"}))
         }
-        "speedtest_status" => Ok(manager.speed_tests.status().await),
-        "speedtest_capability" => Ok(manager.speed_tests.capability()),
         _ => Err(anyhow!("unknown action")),
     };
     result.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
@@ -3429,7 +3420,6 @@ mod tests {
             tcp_session_tests: tcp_session_test::TcpSessionTestManager::new(),
             last_status: Arc::new(RwLock::new(HashMap::new())),
             config_path: root.join("config.json"),
-            speed_tests: speedtest::SpeedTestManager::new(),
             state_path: root.join("state.json"),
             port_min: listen_port,
             port_max: listen_port,
@@ -3516,7 +3506,6 @@ mod tests {
             tcp_session_tests: tcp_session_test::TcpSessionTestManager::new(),
             last_status: Arc::new(RwLock::new(HashMap::new())),
             config_path,
-            speed_tests: speedtest::SpeedTestManager::new(),
             state_path,
             port_min: 20000,
             port_max: 20020,
