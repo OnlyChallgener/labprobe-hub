@@ -70,14 +70,15 @@ def _local_agent_asset(name: str) -> Path | None:
     return None
 
 
-def _fallback_manifest(hub: Any) -> Dict[str, Any]:
+def _read_local_manifest(hub: Any) -> tuple[Dict[str, Any], bytes | None]:
     local = _local_agent_asset("latest.json")
     if local is not None:
         try:
-            value = hub.json.loads(local.read_text(encoding="utf-8"))
-            if isinstance(value, dict) and value.get("versionName"):
-                return value
-        except Exception as exc:
+            content = local.read_bytes()
+            value = hub.json.loads(content.decode("utf-8"))
+            if isinstance(value, dict) and isinstance(value.get("versionName"), str) and value["versionName"].strip():
+                return value, content
+        except (OSError, ValueError) as exc:
             hub.LOGGER.warning("local agent manifest parse failed: %s", exc)
 
     return {
@@ -87,9 +88,11 @@ def _fallback_manifest(hub: Any) -> Dict[str, Any]:
         "source": "hub-local-unavailable",
         "error": "agent_manifest_unavailable",
         "message": "本地更新清单不可用，请恢复与安装文件匹配的更新清单",
-    }
+    }, None
 
 
+def _fallback_manifest(hub: Any) -> Dict[str, Any]:
+    return _read_local_manifest(hub)[0]
 
 def _install_update_repository_routes(hub: Any) -> None:
     if getattr(hub, "_final_update_repository_patched", False):
@@ -98,17 +101,19 @@ def _install_update_repository_routes(hub: Any) -> None:
     def agent_asset(name: str) -> Any:
         if name not in AGENT_ASSET_NAMES:
             abort(404)
+        if name == "latest.json":
+            manifest, content = _read_local_manifest(hub)
+            if content is None:
+                return jsonify(manifest), 503
+            return hub.app.response_class(content, mimetype="application/json", headers={"Cache-Control": "no-cache"})
         local = _local_agent_asset(name)
         if local is not None:
             mimetype = {
-                "latest.json": "application/json; charset=utf-8",
                 "checksums.txt": "text/plain; charset=utf-8",
                 "install.sh": "text/x-shellscript; charset=utf-8",
                 "labprobe-install.sh": "text/x-shellscript; charset=utf-8",
             }.get(name, "application/octet-stream")
             return send_file(local, mimetype=mimetype, conditional=True, max_age=0)
-        if name == "latest.json":
-            return jsonify(_fallback_manifest(hub))
         if name == "labprobe-install.sh":
             installer = _local_agent_asset("install.sh")
             if installer is not None:
