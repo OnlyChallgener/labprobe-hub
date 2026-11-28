@@ -6,6 +6,21 @@ import os
 from typing import Any, Dict
 
 
+def router_firmware_identity(static: dict) -> dict:
+    identity = {}
+    for field, aliases in (
+        ("serialNumber", ("serial_number", "serialNumber", "sn")),
+        ("version", ("sw_version", "software", "firmware")),
+        ("model", ("model", "product_name")),
+    ):
+        for alias in aliases:
+            value = static.get(alias)
+            if isinstance(value, str) and value.strip() not in ("", "--"):
+                identity[field] = value.strip()
+                break
+    return identity
+
+
 def is_be50_firmware(name: str = "") -> bool:
     identity = " ".join((
         os.environ.get("ROUTER_FIRMWARE_FAMILY", ""),

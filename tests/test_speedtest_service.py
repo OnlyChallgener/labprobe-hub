@@ -272,17 +272,48 @@ def test_capability_requires_nodes_state_and_live_wan():
     assert driver.calls[0]["data"] == {"type": "get_servers", "sdk": "globalspeed"}
 
 
+def test_capability_only_is_cached_per_router_and_firmware():
+    from types import SimpleNamespace
+    from router_core.cache.router_cache import RouterCache
+
+    client, driver = build_client({"get_servers": SERVERS, "get_proc_stat": PROC_STAT})
+    driver.cache = RouterCache()
+    static = {"sn": "router-a", "sw_version": "1"}
+    driver.router_ws_monitor = SimpleNamespace(firmware_identity=lambda: static.copy())
+    path = "/api/router/speedtest/capability?capabilityOnly=1"
+
+    def get(suffix=""):
+        return client.get(path + suffix).get_json()["data"]
+
+    assert get()["supported"] is True
+    assert get()["supported"] is True
+    assert len(driver.calls) == 2
+    static["sw_version"] = "2"
+    driver.responses["get_proc_stat"] = {}
+    assert get()["supported"] is True
+    assert get()["reason"] == "firmware_contract_unavailable"
+    assert len(driver.calls) == 4
+    driver.responses["get_servers"] = {"error_code": -32601}
+    assert get("&force=1")["supported"] is False
+    assert get()["supported"] is False
+    assert len(driver.calls) == 5
+    static["sn"] = "router-b"
+    driver.responses["get_servers"] = SERVERS
+    assert get()["supported"] is None
+    assert len(driver.calls) == 7
+
+
 def test_capability_does_not_mistake_catalog_for_engine():
     client, driver = build_client({"get_servers": SERVERS,
                                    "get_proc_stat": {"error_code": "1"}})
     data = client.get("/api/router/speedtest/capability").get_json()["data"]
-    assert data["supported"] is False
+    assert data["supported"] is None
     assert data["reason"] == "firmware_contract_unavailable"
     assert len(driver.calls) == 2
 
 
 def test_start_route_builds_firmware_set_nodes_shape():
-    client, driver = build_client({})
+    client, driver = build_client({"get_proc_stat": PROC_STAT})
     response = client.post("/api/router/speedtest/start",
                            json={"intf": ["wan"], "nodes": {"wan": "308000101"}})
     assert response.status_code == 202
@@ -293,7 +324,7 @@ def test_start_route_builds_firmware_set_nodes_shape():
 
 
 def test_start_route_uses_native_multi_wan_shape_for_aggregate():
-    client, driver = build_client({})
+    client, driver = build_client({"get_proc_stat": PROC_STAT})
     response = client.post("/api/router/speedtest/start", json={
         "intf": ["wan", "wan1"], "nodes": {"wan": "308000101", "wan1": "301000101"},
     })
@@ -306,13 +337,13 @@ def test_start_route_uses_native_multi_wan_shape_for_aggregate():
 
 
 def test_start_route_defaults_to_auto_node():
-    client, driver = build_client({})
+    client, driver = build_client({"get_proc_stat": PROC_STAT})
     client.post("/api/router/speedtest/start", json={"intf": ["wan"]})
     assert driver.calls[-1]["data"]["set_nodes"] == {"wan": ["0"]}
 
 
 def test_start_route_reports_router_rejection_as_409():
-    client, _ = build_client({"start_test": {"error_code": "1"}})
+    client, _ = build_client({"get_proc_stat": PROC_STAT, "start_test": {"error_code": "1"}})
     response = client.post("/api/router/speedtest/start", json={"intf": ["wan"]})
     assert response.status_code == 409
     assert response.get_json()["error"] == "router_rejected"
@@ -362,14 +393,50 @@ def test_unauthorized_is_rejected():
     assert hub.app.test_client().get("/api/router/speedtest/ports").status_code == 401
 
 
-def test_be50_hides_native_speedtest_but_allows_read_only_capability(monkeypatch):
-    monkeypatch.setenv("ROUTER_FIRMWARE_FAMILY", "be50-stock")
-    client, driver = build_client({"port_status": PORT_STATUS})
-    for path in ("servers", "state", "progress", "history"):
-        assert client.get("/api/router/speedtest/" + path).status_code == 422
-    assert client.post("/api/router/speedtest/start", json={}).status_code == 422
+def test_explicit_missing_module_reports_unsupported_to_new_and_old_clients():
+    client, driver = build_client({"get_servers": {"error_code": -32601},
+                                   "get_proc_stat": {"error_code": -32601}})
+    capability = client.get("/api/router/speedtest/capability").get_json()["data"]
+    assert capability["supported"] is False
+    assert capability["reason"] == "firmware_module_unsupported"
+    result = client.post("/api/router/speedtest/start", json={"intf": ["wan"]})
+    assert result.status_code == 410
+    assert "自建路由器测速已停用" in result.get_json()["message"]
+    assert all(call["data"].get("type") != "start_test" for call in driver.calls)
+
+
+def test_retired_routes_do_not_invoke_the_firmware():
+    driver = FakeDriver({})
+    hub = FakeHub(driver)
+    hub.check_hook_token = lambda: True
+    st.install_speedtest_service(hub)
+    client = hub.app.test_client()
+    for method, route in (("get", "commands"), ("post", "ack"), ("post", "status")):
+        response = getattr(client, method)("/api/router/speedtest/" + route)
+        assert response.status_code == 410
+        assert response.json["error"] == "speedtest_retired"
+    assert client.post("/api/router/speedtest/start", json={"engine": "agent"}).status_code == 410
+    response = client.post("/api/router/speedtest/start?engine=firmware", json={"engine": "custom"})
+    assert response.status_code == 410
+    hub.check_hook_token = lambda: False
+    assert client.get("/api/router/speedtest/commands").status_code == 401
     assert driver.calls == []
-    assert client.get("/api/router/speedtest/ports").status_code == 200
-    assert client.get("/api/router/speedtest/capability").get_json()["data"]["supported"] is False
-    assert all(call["data"] is None or call["data"].get("type") != "start_test"
-               for call in driver.calls)
+
+
+def test_unknown_native_state_never_starts_and_empty_ack_is_not_success():
+    client, driver = build_client({})
+    response = client.post("/api/router/speedtest/start", json={"intf": ["wan"]})
+    assert response.status_code == 503
+    assert [call["data"]["type"] for call in driver.calls] == ["get_proc_stat"]
+    client, driver = build_client({"get_proc_stat": {"get_proc_stat": "0"}, "start_test": {}})
+    response = client.post("/api/router/speedtest/start", json={"intf": ["wan"]})
+    assert response.status_code == 409
+    assert [call["data"]["type"] for call in driver.calls] == ["get_proc_stat", "start_test"]
+
+
+def test_stock_be50_with_native_firmware_can_use_native_speedtest(monkeypatch):
+    monkeypatch.setenv("ROUTER_FIRMWARE_FAMILY", "be50-stock")
+    client, driver = build_client({"get_servers": SERVERS, "get_proc_stat": PROC_STAT})
+    assert client.get("/api/router/speedtest/capability?capabilityOnly=1").json["data"]["supported"] is True
+    assert client.post("/api/router/speedtest/start", json={"intf": ["wan"]}).status_code == 202
+    assert driver.calls[-1]["data"]["type"] == "start_test"

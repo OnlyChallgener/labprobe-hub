@@ -50,10 +50,13 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from flask import Blueprint, jsonify, request
+
+from router_capabilities import router_firmware_identity
 
 MODULE = "speedtest"
 DEFAULT_NODE = "0"
@@ -329,6 +332,21 @@ def _resolve_driver(hub: Any) -> Any:
     return driver
 
 
+def _retired_speedtest():
+    return jsonify({"ok": False, "error": "speedtest_retired",
+                    "message": "自建路由器测速已停用"}), 410
+
+
+def _module_unavailable(value):
+    if isinstance(value, dict):
+        if value.get('supported') is False or any(value.get(k) in (-32601, '-32601') for k in ('code', 'error_code')):
+            return True
+        value = ' '.join(str(value.get(field) or '') for field in ('msg', 'message', 'error'))
+    text = str(value).strip().lower()
+    return text in {'module not found', 'method not found', 'speedtest module not found',
+                    '测速模块不存在', '固件不支持网络测速', 'unsupported_feature'}
+
+
 def _call(driver: Any, data: Optional[Dict[str, Any]], timeout: Tuple[int, int],
           module: str = MODULE) -> Dict[str, Any]:
     try:
@@ -336,6 +354,9 @@ def _call(driver: Any, data: Optional[Dict[str, Any]], timeout: Tuple[int, int],
     except SpeedTestError:
         raise
     except Exception as error:  # noqa: BLE001 - mapped onto the public contract
+        if module == MODULE and _module_unavailable(error):
+            raise SpeedTestError("自建路由器测速已停用，当前固件无原生测速",
+                                 "native_speedtest_unsupported", 410) from error
         code = _text(getattr(error, "code", ""), 64) or "speedtest_failed"
         status = getattr(error, "http_status", None) or getattr(error, "status_code", None) or 502
         try:
@@ -346,7 +367,11 @@ def _call(driver: Any, data: Optional[Dict[str, Any]], timeout: Tuple[int, int],
             status = 502
         message = _text(str(error), 300) or "测速请求失败，请稍后重试"
         raise SpeedTestError(message, code, status) from error
-    return _payload(result)
+    payload = _payload(result)
+    if module == MODULE and (_module_unavailable(result) or _module_unavailable(payload)):
+        raise SpeedTestError("自建路由器测速已停用，当前固件无原生测速",
+                             "native_speedtest_unsupported", 410)
+    return payload
 
 
 def install_speedtest_service(hub: Any, logger: Optional[Callable[..., Any]] = None) -> Blueprint:
@@ -354,17 +379,29 @@ def install_speedtest_service(hub: Any, logger: Optional[Callable[..., Any]] = N
     log = logger or getattr(hub, "LOGGER", None)
     bp = Blueprint("router_speedtest", __name__, url_prefix="/api/router/speedtest")
 
+    capability_lock = threading.Lock()
+
     @bp.before_request
-    def _authorize():  # pragma: no cover - exercised through the routes
+    def _authorize():
+        if request.endpoint == f"{bp.name}.retired_agent_speedtest":
+            if not hub.check_hook_token():
+                return jsonify({"ok": False, "error": "unauthorized"}), 401
+            return None
         if not hub.check_app_token():
             return jsonify({"ok": False, "error": "unauthorized"}), 401
-        from router_capabilities import is_be50_firmware
-        if is_be50_firmware() and request.path not in {
-            "/api/router/speedtest/ports", "/api/router/speedtest/capability"
-        }:
-            return jsonify({"ok": False, "error": "unsupported_feature",
-                            "message": "当前路由器固件不支持网络测速"}), 422
+        body = request.get_json(silent=True) if request.method == 'POST' else None
+        engines = request.args.getlist("engine")
+        if isinstance(body, dict):
+            engines.append(body.get("engine"))
+        if any(str(engine or "").strip().lower() in {"agent", "custom"} for engine in engines):
+            return _retired_speedtest()
         return None
+
+    @bp.get('/commands')
+    @bp.post('/ack')
+    @bp.post('/status')
+    def retired_agent_speedtest():
+        return _retired_speedtest()
 
     @bp.errorhandler(SpeedTestError)
     def _handle_speedtest_error(error: SpeedTestError):
@@ -395,36 +432,68 @@ def install_speedtest_service(hub: Any, logger: Optional[Callable[..., Any]] = N
 
     @bp.get("/capability")
     def get_capability():
-        """Read-only firmware probe for new router models; node access is not an engine."""
-        driver = _resolve_driver(hub)
+        """Use cached router identity and return support separately from live WAN status."""
+        include_ports = request.args.get("capabilityOnly") != "1"
+        force = request.args.get("force") == "1"
+        supported, verified = None, False
         try:
-            nodes = normalize_servers(_call(
-                driver, {"type": "get_servers", "sdk": "globalspeed"}, READ_TIMEOUT))
-            state_payload = _call(driver, {"type": "get_proc_stat"}, READ_TIMEOUT)
+            driver = _resolve_driver(hub)
         except SpeedTestError:
-            return jsonify({"ok": True, "data": {
-                "supported": False, "ready": False, "engine": None,
-                "nodeSource": None, "testableIntfs": [],
-                "reason": "firmware_contract_unavailable"}})
-        if nodes["errorCode"] not in {"0", "-0"} or not nodes["servers"]:
-            return jsonify({"ok": True, "data": {
-                "supported": False, "ready": False, "engine": None,
-                "nodeSource": None, "testableIntfs": [],
-                "reason": "no_globalspeed_nodes"}})
-        if str(state_payload.get("get_proc_stat")) not in {"0", "1"}:
-            return jsonify({"ok": True, "data": {
-                "supported": False, "ready": False, "engine": None,
-                "nodeSource": None, "testableIntfs": [],
-                "reason": "firmware_contract_unavailable"}})
-        try:
-            ports = normalize_ports(_call(driver, None, READ_TIMEOUT, module="port_status"))
-            testable = ports["testable"]
-        except SpeedTestError:
-            testable = []
+            driver = None
+        if driver is not None:
+            with capability_lock:
+                cache = getattr(driver, "cache", None)
+                monitor = getattr(driver, "router_ws_monitor", None)
+                static = monitor.firmware_identity() if monitor is not None else {}
+                identity = router_firmware_identity(static)
+                serial = identity.get("serialNumber", "")
+                firmware = identity.get("version", "")
+                cached = cache.peek("speedtest-native-capability") if cache is not None else None
+                saved = dict(cached or {})
+                if serial and saved.get("serial") and serial != saved["serial"]:
+                    saved = {}
+                serial = serial or saved.get("serial", "")
+                supported = saved.get("supported")
+                verified = type(supported) is bool and (not firmware or saved.get("firmware") == firmware)
+                recent_failure = (saved.get("failedFirmware") == firmware
+                                  and time.monotonic() - saved.get("failedAt", 0) < 30)
+                if force or (not verified and not recent_failure):
+                    result = None
+                    try:
+                        nodes = normalize_servers(_call(
+                            driver, {"type": "get_servers", "sdk": "globalspeed"}, READ_TIMEOUT))
+                        state = _call(driver, {"type": "get_proc_stat"}, READ_TIMEOUT)
+                        if (nodes["errorCode"] in {"0", "-0"} and nodes["servers"]
+                                and str(state.get("get_proc_stat")) in {"0", "1"}):
+                            result = True
+                    except SpeedTestError as error:
+                        if error.code == "native_speedtest_unsupported":
+                            result = False
+                    if result is None:
+                        verified = False
+                        saved.update(serial=serial, failedFirmware=firmware, failedAt=time.monotonic())
+                    else:
+                        supported, verified = result, True
+                        saved = {"serial": serial, "firmware": firmware, "supported": result}
+                    if cache is not None:
+                        cache.set("speedtest-native-capability", saved)
+
+        testable = []
+        if supported is True and verified and include_ports:
+            try:
+                testable = normalize_ports(_call(driver, None, READ_TIMEOUT, module="port_status"))["testable"]
+            except SpeedTestError:
+                pass
+        reason = "firmware_contract_unavailable"
+        if verified and supported is False:
+            reason = "firmware_module_unsupported"
+        elif verified and supported is True:
+            reason = "no_connected_wan" if include_ports and not testable else None
         return jsonify({"ok": True, "data": {
-            "supported": True, "ready": bool(testable), "engine": "firmware",
-            "nodeSource": "globalspeed", "testableIntfs": testable,
-            "reason": None if testable else "no_connected_wan"}})
+            "supported": supported, "ready": bool(testable),
+            "engine": "firmware" if supported is True else None,
+            "nodeSource": "globalspeed" if verified and supported is True else None,
+            "testableIntfs": testable, "reason": reason}})
 
     @bp.get("/state")
     def get_state():
@@ -465,7 +534,11 @@ def install_speedtest_service(hub: Any, logger: Optional[Callable[..., Any]] = N
         # 是重复点击（界面一次按下会连着发两个 POST，实测 09:14:15 同一秒 202 + 409）。
         # 先把路由器自己的进程状态问一遍，正在跑就直接报「已在进行中」，别让它变成一条
         # 红色「未能启动测速」。
-        if normalize_state(_call(driver, {"type": "get_proc_stat"}, READ_TIMEOUT))["running"]:
+        state = _call(driver, {"type": "get_proc_stat"}, READ_TIMEOUT)
+        if str(state.get("get_proc_stat")) not in {"0", "1"}:
+            raise SpeedTestError("暂时无法确认固件原生测速状态，请稍后重试",
+                                 "native_speedtest_unavailable", 503)
+        if normalize_state(state)["running"]:
             return jsonify({
                 "ok": True,
                 "data": {
@@ -476,7 +549,7 @@ def install_speedtest_service(hub: Any, logger: Optional[Callable[..., Any]] = N
                 },
             }), 202
         payload = _call(driver, data, START_TIMEOUT)
-        error_code = _text(payload.get("error_code"), 8) or "0"
+        error_code = _text(payload.get("error_code"), 8)
         if error_code not in {"0", "-0"}:
             raise SpeedTestError(
                 "路由器未能启动测速，请确认宽带连接后重试",

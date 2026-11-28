@@ -20,7 +20,7 @@ import websocket
 
 import router_compat
 import router_rpc_v010
-from router_capabilities import firmware_features
+from router_capabilities import firmware_features, router_firmware_identity
 from router_core.wan_telemetry import canonical_wan_rows, normalize_wan_telemetry
 
 
@@ -316,6 +316,7 @@ class RouterWebSocketMonitor:
             self._authenticated_at = 0.0
             self._url = ""
             self._last_error = ""
+            self._messages.pop("static", None)
         self._authenticated.clear()
         self._stop = threading.Event()
         self._thread = None
@@ -421,6 +422,15 @@ class RouterWebSocketMonitor:
             return
         now = time.time()
         with self._lock:
+            if message_type == "static":
+                previous = router_firmware_identity(self._messages.get("static") or {})
+                identity = router_firmware_identity(message)
+                if not identity.get("serialNumber") or identity.get("serialNumber") == previous.get("serialNumber"):
+                    identity = {**previous, **identity}
+                message = dict(message)
+                for field, key in (("serialNumber", "serial_number"), ("version", "sw_version")):
+                    if field in identity:
+                        message[key] = identity[field]
             self._messages[message_type] = message
             self._message_at[message_type] = now
             self._last_message_at = now
@@ -643,6 +653,10 @@ class RouterWebSocketMonitor:
                 last_logged_error = message
                 self._stop.wait(retry)
                 retry = min(MAX_ROUTER_RETRY_SECONDS, retry + 1.0)
+
+    def firmware_identity(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._messages.get("static") or {})
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:

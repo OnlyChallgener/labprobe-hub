@@ -86,3 +86,16 @@ def test_be72_monitor_still_authenticates_and_connects(monkeypatch):
 
     authenticate.assert_called_once_with(force=False)
     connect.assert_called_once()
+
+
+def test_firmware_identity_uses_static_frames_without_crossing_routers(monkeypatch):
+    monitor = RouterWebSocketMonitor(SimpleNamespace(config={}), Mock())
+    monkeypatch.setattr(monitor, "start", Mock())
+    monitor._store_low_frequency({"type": "static", "sn": "router-a", "software": "1"})
+    monitor._store_low_frequency({"type": "static", "sw_version": "--"})
+    assert monitor.firmware_identity()["sw_version"] == "1"
+    monitor._store_low_frequency({"type": "static", "serialNumber": "router-b"})
+    assert monitor.firmware_identity()["serial_number"] == "router-b"
+    assert "sw_version" not in monitor.firmware_identity()
+    monitor.restart()
+    assert monitor.firmware_identity() == {}
