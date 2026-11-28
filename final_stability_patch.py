@@ -80,36 +80,15 @@ def _fallback_manifest(hub: Any) -> Dict[str, Any]:
         except Exception as exc:
             hub.LOGGER.warning("local agent manifest parse failed: %s", exc)
 
-    version = (os.environ.get("LABRELAY_RELEASE_VERSION") or "0.2.82").strip()
-    public_root = (os.environ.get("UPDATE_REPOSITORY_ROOT") or "").strip().rstrip("/")
-    fallback_root = "https://github.com/OnlyChallgener/labprobe-hub/releases/latest/download"
-    if not public_root:
-        public_root = fallback_root
-    asset_prefix = "" if "/releases/" in public_root else "/agent"
-    def asset_url(name: str) -> str:
-        return f"{public_root}{asset_prefix}/{name}"
     return {
         "schemaVersion": 1,
-        "versionName": version,
-        "changelog": "LabRelay OpenWrt installer and update-source stability fixes.",
-        "installUrl": asset_url("install.sh"),
-        "checksumsUrl": asset_url("checksums.txt"),
-        "binaries": {
-            "arm64": {
-                "url": asset_url("labrelay-linux-arm64"),
-                "fallbackUrl": f"{fallback_root}/labrelay-linux-arm64",
-            },
-            "armv7": {
-                "url": asset_url("labrelay-linux-armv7"),
-                "fallbackUrl": f"{fallback_root}/labrelay-linux-armv7",
-            },
-        },
-        "installer": {
-            "url": asset_url("install.sh"),
-            "fallbackUrl": f"{fallback_root}/labprobe-install.sh",
-        },
-        "source": "hub-local-fallback",
+        "versionName": "",
+        "binaries": {},
+        "source": "hub-local-unavailable",
+        "error": "agent_manifest_unavailable",
+        "message": "本地更新清单不可用，请恢复与安装文件匹配的更新清单",
     }
+
 
 
 def _install_update_repository_routes(hub: Any) -> None:
