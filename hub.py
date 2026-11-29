@@ -92,6 +92,9 @@ DATA_LOCK_BYPASS_PREFIXES = (
     "/api/router/stun",
     "/api/wireguard",
     "/api/router/wireguard",
+    # Retired Relay poll path. It has no route in this Hub version and must not
+    # queue behind the request-wide lock before returning its 404.
+    "/api/router/speedtest/commands",
     "/api/tcp-session-test",
     "/api/router/tcp-session-test",
     "/api/router/child-guard",

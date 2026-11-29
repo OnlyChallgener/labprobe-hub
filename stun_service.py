@@ -14,6 +14,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import threading
@@ -25,6 +26,23 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 from flask import Blueprint, jsonify, request
 
 import router_rpc
+
+logger = logging.getLogger("stun_service")
+
+
+def _load_hub_document(hub: Any, path: Path, default: Any) -> Any:
+    # STUN reconciliation has its own lock; use SQLite's document lock rather
+    # than waiting behind unrelated legacy requests.
+    store = getattr(hub, "STORE", None)
+    return store.load(path, default) if store is not None else hub.load_json(path, default)
+
+
+def _save_hub_document(hub: Any, path: Path, value: Any) -> None:
+    store = getattr(hub, "STORE", None)
+    if store is not None:
+        store.save(path, value)
+    else:
+        hub.save_json(path, value)
 
 
 SERVICE_TEMPLATES = {
@@ -226,7 +244,7 @@ class StunService:
         self._migrate_legacy_tcp_server()
 
     def _document(self) -> Dict[str, Any]:
-        raw = self.hub.load_json(self.rules_path, {"revision": 0, "rules": []})
+        raw = _load_hub_document(self.hub, self.rules_path, {"revision": 0, "rules": []})
         if not isinstance(raw, dict):
             raw = {}
         rules = []
@@ -253,7 +271,7 @@ class StunService:
             "updatedAt": _now_text(),
             "rules": [dict(row) for row in rows],
         }
-        self.hub.save_json(self.rules_path, document)
+        _save_hub_document(self.hub, self.rules_path, document)
         return document
 
     def _migrate_legacy_tcp_server(self) -> None:
@@ -393,11 +411,11 @@ class StunService:
         return [dict(row) for row in raw.get("commands", []) if isinstance(row, dict)] if isinstance(raw, dict) else []
 
     def _command_document(self) -> Dict[str, Any]:
-        raw = self.hub.load_json(self.commands_path, {"commands": []})
+        raw = _load_hub_document(self.hub, self.commands_path, {"commands": []})
         return copy.deepcopy(raw) if isinstance(raw, dict) else {"commands": []}
 
     def _save_commands(self, commands: Iterable[Dict[str, Any]]) -> None:
-        self.hub.save_json(self.commands_path, {"commands": [dict(row) for row in commands]})
+        _save_hub_document(self.hub, self.commands_path, {"commands": [dict(row) for row in commands]})
 
     @staticmethod
     def _compact_commands(commands: Iterable[Dict[str, Any]], terminal_limit: int = 100) -> List[Dict[str, Any]]:
@@ -492,7 +510,7 @@ class StunService:
             raise ValueError("所选 WAN 线路暂不可用或 Relay 尚不支持 STUN 线路绑定")
 
     def _status_record(self) -> Dict[str, Any]:
-        raw = self.hub.load_json(self.status_path, {})
+        raw = _load_hub_document(self.hub, self.status_path, {})
         return raw if isinstance(raw, dict) else {}
 
     def _reported_rules(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
@@ -512,7 +530,7 @@ class StunService:
         return {rule_id: row["runtime"] for rule_id, row in self._reported_rules().items()}
 
     def _history(self) -> Dict[str, List[Dict[str, Any]]]:
-        raw = self.hub.load_json(self.history_path, {})
+        raw = _load_hub_document(self.hub, self.history_path, {})
         return {str(key): list(value) for key, value in raw.items() if isinstance(value, list)} if isinstance(raw, dict) else {}
 
     def _remember_endpoint(self, rule: Dict[str, Any] | str, runtime: Dict[str, Any]) -> None:
@@ -540,23 +558,23 @@ class StunService:
             # Hub receive time for an unknown Relay mapping timestamp.
             rows[0]["updatedAt"] = updated_at
         history[rule_id] = rows[:3]
-        self.hub.save_json(self.history_path, history)
+        _save_hub_document(self.hub, self.history_path, history)
 
     def _firewall_bindings(self) -> Dict[str, Dict[str, Any]]:
-        raw = self.hub.load_json(self.firewall_path, {})
+        raw = _load_hub_document(self.hub, self.firewall_path, {})
         rows = raw.get("rules", {}) if isinstance(raw, dict) else {}
         return {str(key): dict(value) for key, value in rows.items() if isinstance(value, dict)} if isinstance(rows, dict) else {}
 
     def _save_firewall_bindings(self, rows: Dict[str, Dict[str, Any]]) -> None:
-        self.hub.save_json(self.firewall_path, {"updatedAt": _now_text(), "rules": rows})
+        _save_hub_document(self.hub, self.firewall_path, {"updatedAt": _now_text(), "rules": rows})
 
     def _native_mapping_bindings(self) -> Dict[str, Dict[str, Any]]:
-        raw = self.hub.load_json(self.native_mapping_path, {})
+        raw = _load_hub_document(self.hub, self.native_mapping_path, {})
         rows = raw.get("rules", {}) if isinstance(raw, dict) else {}
         return {str(key): dict(value) for key, value in rows.items() if isinstance(value, dict)} if isinstance(rows, dict) else {}
 
     def _save_native_mapping_bindings(self, rows: Dict[str, Dict[str, Any]]) -> None:
-        self.hub.save_json(self.native_mapping_path, {"updatedAt": _now_text(), "rules": rows})
+        _save_hub_document(self.hub, self.native_mapping_path, {"updatedAt": _now_text(), "rules": rows})
 
     def _reconcile_native_mapping_fingerprints(self) -> None:
         """Refresh legacy fingerprints only when every forwarding field still matches."""
@@ -961,10 +979,10 @@ class StunService:
         locks or IO to Router/Devices realtime.
         """
         desired_before = copy.deepcopy(
-            self.hub.load_json(self.rules_path, {"revision": 0, "rules": []})
+            _load_hub_document(self.hub, self.rules_path, {"revision": 0, "rules": []})
         )
         commands_before = self._command_document()
-        history_before = copy.deepcopy(self.hub.load_json(self.history_path, {})) if snapshot_history else None
+        history_before = copy.deepcopy(_load_hub_document(self.hub, self.history_path, {})) if snapshot_history else None
         native_before = self._snapshot_native_mapping(rule_id) if snapshot_native else None
         firewall_before = self._snapshot_firewall(rule_id) if snapshot_firewall else None
         try:
@@ -989,7 +1007,7 @@ class StunService:
                 if value is None:
                     continue
                 try:
-                    self.hub.save_json(path, copy.deepcopy(value))
+                    _save_hub_document(self.hub, path, copy.deepcopy(value))
                 except Exception as rollback_error:
                     rollback_errors.append(f"{label}: {rollback_error}")
             if rollback_errors:
@@ -1210,7 +1228,7 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
                         history = service._history()
                         if rule_id in history:
                             history.pop(rule_id, None)
-                            service.hub.save_json(service.history_path, history)
+                            _save_hub_document(service.hub, service.history_path, history)
 
                     service.mutate(
                         rule_id,
@@ -1382,10 +1400,11 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
         if not hub.check_hook_token():
             return jsonify({"ok": False, "error": "Hook 令牌无效"}), 401
         payload = request.get_json(silent=True) or {}
+        endpoint_updates = []
         with service.lock:
             document = service._document()
             record = {"router": _text(request.args.get("router")) or service._router_name(), "receivedAt": _now_text(), "receivedEpoch": _now(), "status": payload}
-            service.hub.save_json(service.status_path, record)
+            _save_hub_document(service.hub, service.status_path, record)
             runtime = service._runtime()
             rules = document["rules"]
             desired = {rule["id"]: rule for rule in rules}
@@ -1404,6 +1423,9 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
             for rule in rules:
                 current = runtime.get(rule["id"], {})
                 service._remember_endpoint(rule, current)
+                endpoint = _text(current.get("publicEndpoint"))
+                if _bool(rule.get("enabled")) and _text(current.get("state")) == "mapped" and endpoint:
+                    endpoint_updates.append((rule["id"], endpoint))
                 if _bool(rule.get("enabled")) and service._is_native_forward(rule):
                     try:
                         service.ensure_native_mapping(rule)
@@ -1428,7 +1450,16 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
                     firewall_bindings = service._firewall_bindings()
                     firewall_bindings[rule["id"]] = {**firewall_bindings.get(rule["id"], {}), **result}
                     service._save_firewall_bindings(firewall_bindings)
-            return jsonify({"ok": True, "receivedAt": record["receivedAt"]})
+        # Do not acquire the WireGuard lock while holding the STUN lock. The
+        # WireGuard API can reconcile STUN bindings in the opposite direction.
+        wireguard = getattr(hub, "WIREGUARD_SERVICE", None)
+        if wireguard is not None:
+            for rule_id, endpoint in endpoint_updates:
+                try:
+                    wireguard.update_stun_endpoint_for_rule(rule_id, endpoint)
+                except Exception as error:
+                    logger.warning("WireGuard STUN endpoint sync failed for rule %s: %s", rule_id, error)
+        return jsonify({"ok": True, "receivedAt": record["receivedAt"]})
 
     return bp
 

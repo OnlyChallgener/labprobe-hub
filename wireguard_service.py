@@ -26,6 +26,21 @@ WIREGUARD_APPLY_MAX_ATTEMPTS = 5
 WIREGUARD_APPLY_RETRY_DELAYS = (15, 30, 60, 120)
 
 
+def _load_hub_document(hub: Any, path: Path, default: Any) -> Any:
+    # WireGuard APIs have their own service lock; avoid coupling them to the
+    # legacy request-wide lock used by unrelated Hub endpoints.
+    store = getattr(hub, "STORE", None)
+    return store.load(path, default) if store is not None else hub.load_json(path, default)
+
+
+def _save_hub_document(hub: Any, path: Path, value: Any) -> None:
+    store = getattr(hub, "STORE", None)
+    if store is not None:
+        store.save(path, value)
+    else:
+        hub.save_json(path, value)
+
+
 def _text(value: Any) -> str:
     return str(value or "").strip()
 
@@ -109,7 +124,7 @@ class WireGuardService:
         return _text(resolver()) if callable(resolver) else "router"
 
     def document(self) -> Dict[str, Any]:
-        raw = self.hub.load_json(self.document_path, {})
+        raw = _load_hub_document(self.hub, self.document_path, {})
         raw = raw if isinstance(raw, dict) else {}
         return {
             "version": 1,
@@ -123,7 +138,7 @@ class WireGuardService:
     def _save_document(self, document: Dict[str, Any]) -> None:
         if _has_secret(document):
             raise ValueError("Hub 不允许保存 WireGuard 私钥或预共享密钥")
-        self.hub.save_json(self.document_path, document)
+        _save_hub_document(self.hub, self.document_path, document)
 
     def _stun_rule(self, rule_id: str) -> Optional[Dict[str, Any]]:
         """Read the STUN rule owned by the existing STUN service.
@@ -134,14 +149,15 @@ class WireGuardService:
         also keeps the test seam small.
         """
         service = getattr(self.hub, "STUN_SERVICE", None)
-        if service is not None:
-            document = getattr(service, "_document", None)
-            if callable(document):
-                raw = document()
+        with self._stun_lifecycle_lock(service):
+            if service is not None:
+                document = getattr(service, "_document", None)
+                if callable(document):
+                    raw = document()
+                else:
+                    raw = _load_hub_document(self.hub, Path(self.hub.DATA_DIR) / "stun_rules.json", {})
             else:
-                raw = self.hub.load_json(Path(self.hub.DATA_DIR) / "stun_rules.json", {})
-        else:
-            raw = self.hub.load_json(Path(self.hub.DATA_DIR) / "stun_rules.json", {})
+                raw = _load_hub_document(self.hub, Path(self.hub.DATA_DIR) / "stun_rules.json", {})
         rows = raw.get("rules", []) if isinstance(raw, dict) else []
         return next(
             (dict(row) for row in rows if isinstance(row, dict) and _text(row.get("id")) == rule_id),
@@ -187,29 +203,30 @@ class WireGuardService:
             return
         service = getattr(self.hub, "STUN_SERVICE", None)
         path = Path(self.hub.DATA_DIR) / "stun_rules.json"
-        raw = self.hub.load_json(path, {"revision": 0, "rules": []})
-        if not isinstance(raw, dict):
-            return
-        rules = [dict(row) for row in raw.get("rules", []) if isinstance(row, dict)]
-        updated = False
-        for rule in rules:
-            if _text(rule.get("id")) == rule_id:
-                if _int(rule.get("targetPort")) != listen_port:
-                    rule["targetPort"] = listen_port
-                    updated = True
-        if updated:
-            saved = {
-                **raw,
-                "rules": rules,
-                "revision": _int(raw.get("revision")) + 1,
-                "updatedAt": _now_text(),
-            }
-            self.hub.save_json(path, saved)
-            if service is not None and hasattr(service, "reload"):
-                try:
-                    service.reload()
-                except Exception:
-                    pass
+        with self._stun_lifecycle_lock(service):
+            raw = _load_hub_document(self.hub, path, {"revision": 0, "rules": []})
+            if not isinstance(raw, dict):
+                return
+            rules = [dict(row) for row in raw.get("rules", []) if isinstance(row, dict)]
+            updated = False
+            for rule in rules:
+                if _text(rule.get("id")) == rule_id:
+                    if _int(rule.get("targetPort")) != listen_port:
+                        rule["targetPort"] = listen_port
+                        updated = True
+            if updated:
+                saved = {
+                    **raw,
+                    "rules": rules,
+                    "revision": _int(raw.get("revision")) + 1,
+                    "updatedAt": _now_text(),
+                }
+                _save_hub_document(self.hub, path, saved)
+                if service is not None and hasattr(service, "reload"):
+                    try:
+                        service.reload()
+                    except Exception:
+                        pass
 
     def _validate_stun_binding(
         self,
@@ -266,26 +283,28 @@ class WireGuardService:
         # caller holds the WireGuard transaction lock and will compensate its
         # own desired document/command if this save fails.
         path = Path(self.hub.DATA_DIR) / "stun_rules.json"
-        raw = self.hub.load_json(path, {"revision": 0, "rules": []})
-        if not isinstance(raw, dict):
-            raise RuntimeError("STUN 规则文档无效")
-        rules = [dict(row) for row in raw.get("rules", []) if isinstance(row, dict)]
-        updated = False
-        for rule in rules:
-            rule_id = _text(rule.get("id"))
-            if rule_id not in synced_rule_ids:
-                continue
-            if _int(rule.get("targetPort")) == old_port:
-                rule["targetPort"] = new_port
-                updated = True
-        if not updated:
-            return
-        self.hub.save_json(path, {
-            **raw,
-            "rules": rules,
-            "revision": _int(raw.get("revision")) + 1,
-            "updatedAt": _now_text(),
-        })
+        lifecycle = getattr(self.hub, "STUN_SERVICE", None)
+        with self._stun_lifecycle_lock(lifecycle):
+            raw = _load_hub_document(self.hub, path, {"revision": 0, "rules": []})
+            if not isinstance(raw, dict):
+                raise RuntimeError("STUN 规则文档无效")
+            rules = [dict(row) for row in raw.get("rules", []) if isinstance(row, dict)]
+            updated = False
+            for rule in rules:
+                rule_id = _text(rule.get("id"))
+                if rule_id not in synced_rule_ids:
+                    continue
+                if _int(rule.get("targetPort")) == old_port:
+                    rule["targetPort"] = new_port
+                    updated = True
+            if not updated:
+                return
+            _save_hub_document(self.hub, path, {
+                **raw,
+                "rules": rules,
+                "revision": _int(raw.get("revision")) + 1,
+                "updatedAt": _now_text(),
+            })
 
 
     def _stun_lifecycle(self) -> Any:
@@ -676,11 +695,11 @@ class WireGuardService:
 
 
     def commands(self) -> List[Dict[str, Any]]:
-        raw = self.hub.load_json(self.commands_path, {"commands": []})
+        raw = _load_hub_document(self.hub, self.commands_path, {"commands": []})
         return [dict(row) for row in raw.get("commands", []) if isinstance(row, dict)] if isinstance(raw, dict) else []
 
     def _save_commands(self, rows: Iterable[Dict[str, Any]]) -> None:
-        self.hub.save_json(self.commands_path, {"commands": list(rows)})
+        _save_hub_document(self.hub, self.commands_path, {"commands": list(rows)})
 
     def queue(self, action: str, revision: int, payload: Dict[str, Any], router: str = "", revision_scope: str = "server") -> Dict[str, Any]:
         router = router or self._router_name() or "router"
@@ -950,6 +969,38 @@ class WireGuardService:
             )
             return profile
 
+    def update_stun_endpoint_for_rule(self, stun_rule_id: str, endpoint: str) -> int:
+        """Propagate a newly observed STUN mapping to profiles that own it."""
+        rule_id = _text(stun_rule_id)
+        endpoint = _text(endpoint)
+        if not rule_id or not endpoint:
+            return 0
+        updated = 0
+        with self.lock:
+            document = self.document()
+            server = document.get("server") or {}
+            profiles = [row for row in server.get("endpointProfiles", []) if isinstance(row, dict)]
+            for profile in profiles:
+                if (
+                    _text(profile.get("endpointSource")).lower() != "stun"
+                    or _text(profile.get("stunRuleId")) != rule_id
+                    or not bool(profile.get("enabled", True))
+                    or _text(profile.get("resolvedEndpoint")) == endpoint
+                ):
+                    continue
+                owner = _text(profile.get("owner"))
+                if owner != f"stun:{rule_id}":
+                    continue
+                self.update_endpoint(
+                    _text(profile.get("id")),
+                    "stun",
+                    owner,
+                    endpoint,
+                    _int(profile.get("endpointRevision")),
+                )
+                updated += 1
+        return updated
+
 
 def create_wireguard_blueprint(hub: Any, service: WireGuardService) -> Blueprint:
     bp = Blueprint("wireguard_service", __name__, url_prefix="/api")
@@ -961,7 +1012,7 @@ def create_wireguard_blueprint(hub: Any, service: WireGuardService) -> Blueprint
                 return jsonify({"ok": False, "error": "unauthorized"}), 401
             with service.lock:
                 document = service.document()
-                status = hub.load_json(service.status_path, {})
+                status = _load_hub_document(hub, service.status_path, {})
                 return jsonify({"ok": True, **document, "agentStatus": status if isinstance(status, dict) else {}, "lanForwarding": service.lan_forward_status(document.get("server"))})
         if not hub.check_app_token():
             return jsonify({"ok": False, "error": "unauthorized"}), 401
@@ -1086,7 +1137,7 @@ def create_wireguard_blueprint(hub: Any, service: WireGuardService) -> Blueprint
             return jsonify({"ok": False, "error": "secret material rejected"}), 400
         with service.lock:
             record = {"router": router, "receivedAt": _now_text(), "receivedEpoch": _now(), **payload}
-            hub.save_json(service.status_path, record)
+            _save_hub_document(hub, service.status_path, record)
             document = service.document()
             agent_revision = _int(payload.get("revision"))
             if agent_revision < document["revision"]:
