@@ -61,6 +61,7 @@ impl Default for AgentConfig {
 #[serde(default, rename_all = "camelCase")]
 struct AgentState {
     devices: BTreeMap<String, Value>,
+    unknown_devices: BTreeMap<String, Value>,
     pending_events: Vec<Value>,
     last_success_at: u64,
     last_error: String,
@@ -2238,7 +2239,7 @@ async fn sync_router_dashboard(
     Ok(())
 }
 
-fn collect_user_list() -> Result<Value> {
+async fn collect_user_list() -> Result<Value> {
     let raw = command_output(
         "dev_sta",
         &[
@@ -2251,7 +2252,151 @@ fn collect_user_list() -> Result<Value> {
     if raw.trim().is_empty() {
         bail!("dev_sta returned an empty user_list");
     }
-    serde_json::from_str(&raw).context("parse dev_sta user_list")
+    let value = parse_command_json("dev_sta", &raw)?;
+    let value = match value {
+        Value::Object(ref root) if !root.contains_key("list") && root.get("data").is_some() => root.get("data").cloned().unwrap_or(Value::Null),
+        other => other,
+    };
+    let mut root = match value {
+        Value::Object(root) => root,
+        Value::Array(list) => Map::from_iter([("list".to_string(), Value::Array(list))]),
+        other => bail!("dev_sta returned unsupported user_list payload: {}", other),
+    };
+    let mut devices = BTreeMap::new();
+    find_devices(&Value::Object(root.clone()), &mut devices);
+    let has_presence_state = |device: &Value| {
+        ["onlineState", "online_state", "presenceState", "onlineStatus", "status", "state"]
+            .iter().any(|key| device.get(*key).map(|value| {
+                !value.is_null() && value.as_str().map(|text| !text.trim().is_empty()).unwrap_or(true)
+            }).unwrap_or(false))
+    };
+    let has_new_terminal_schema = devices.values().any(|device| {
+        has_presence_state(device)
+            && ["ipv6List", "addresses", "devModel", "onlineDuration", "offlinetime", "switchPort", "port"]
+                .iter().any(|key| device.get(*key).map(|value| !value.is_null()).unwrap_or(false))
+    });
+    let mut collection = if has_new_terminal_schema {
+        collect_terminal_evidence().await
+    } else {
+        json!({"coverage":"legacy","observedAt":now_epoch(),"sources":{
+            "userList":"ok","wireless":"skipped","fdb":"skipped","dhcp":"skipped","neighbors":"skipped","events":"skipped"
+        },"evidence":{}})
+    };
+    if let Some(collection) = collection.as_object_mut() {
+        collection.insert("strictFirmwarePresence".into(), json!(has_new_terminal_schema));
+    }
+    root.insert("terminalCollection".into(), collection);
+    Ok(Value::Object(root))
+}
+
+async fn bounded_local_text(program: &str, args: &[&str]) -> Option<String> {
+    let args = args.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let output = tokio::process::Command::new(program)
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_millis(750), output).await.ok()??;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn wireless_interfaces() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else { return Vec::new() };
+    entries.filter_map(Result::ok).filter_map(|entry| {
+        let wireless = entry.path().join("phy80211");
+        wireless.exists().then(|| entry.file_name().to_string_lossy().to_string())
+    }).collect()
+}
+
+fn evidence_mac(value: &str) -> Option<String> {
+    let mac = normalize_mac(value);
+    (mac.len() == 17 && mac.as_bytes().step_by(3).all(|b| *b == b':')).then_some(mac)
+}
+
+/// Capability-driven, read-only evidence. Commands share the existing inventory
+/// cadence and have a 750 ms deadline; no ping, probe or active scan is issued.
+async fn collect_terminal_evidence() -> Value {
+    let wireless = async {
+        let mut success = true;
+        let mut rows = Vec::new();
+        let collect = async {
+            for interface in wireless_interfaces() {
+                let Some(text) = bounded_local_text("iw", &["dev", &interface, "station", "dump"]).await else { success = false; continue };
+            let mut current_mac = String::new();
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(mac) = line.strip_prefix("Station ").and_then(|s| s.split_whitespace().next()) {
+                    current_mac = evidence_mac(mac).map(str::to_string).unwrap_or_default();
+                    rows.push(json!({"mac":current_mac,"dev":interface,"associated":true}));
+                } else if !current_mac.is_empty() {
+                    if let Some(signal) = line.strip_prefix("signal: ") {
+                        if let Some(row) = rows.last_mut() { row["rssi"] = json!(signal); }
+                    }
+                    if let Some(rate) = line.strip_prefix("tx bitrate: ") {
+                        if let Some(row) = rows.last_mut() { row["rxrate"] = json!(rate); }
+                    }
+                }
+            }
+            }
+        };
+        if tokio::time::timeout(Duration::from_millis(1500), collect).await.is_err() {
+            success = false;
+        }
+        (rows, success)
+    };
+    let fdb = async {
+        let Some(text) = bounded_local_text("ip", &["bridge", "fdb", "show"]).await else { return (Vec::new(), false) };
+        let rows = text.lines().filter_map(|line| {
+            let parts = line.split_whitespace().collect::<Vec<_>>();
+            let mac = evidence_mac(parts.first()?)?;
+            if parts.iter().any(|x| matches!(*x, "offload" | "self" | "local" | "static" | "permanent")) { return None; }
+            let dev = parts.windows(2).find(|x| x[0] == "dev").map(|x| x[1]).unwrap_or("");
+            Some(json!({"mac":mac,"dev":dev,"state":"DYNAMIC"}))
+        }).collect::<Vec<_>>();
+        (rows, true)
+    };
+    let neighbors = async {
+        let Some(text) = bounded_local_text("ip", &["neigh", "show"]).await else { return (Vec::new(), false) };
+        let rows = text.lines().filter_map(|line| {
+            let parts = line.split_whitespace().collect::<Vec<_>>();
+            let mac = evidence_mac(parts.windows(2).find(|x| x[0] == "lladdr")?.get(1)?)?;
+            let state = parts.last().copied().unwrap_or("");
+            if matches!(state.to_ascii_uppercase().as_str(), "FAILED" | "INCOMPLETE" | "NOARP" | "PERMANENT") { return None; }
+            let dev = parts.windows(2).find(|x| x[0] == "dev").map(|x| x[1]).unwrap_or("");
+            Some(json!({"mac":mac,"ip":parts.first()?,"dev":dev,"state":state}))
+        }).collect::<Vec<_>>();
+        (rows, true)
+    };
+    let leases = std::fs::read_to_string(crate::minute_stats::DHCP_LEASES).unwrap_or_default();
+    let dhcp_ok = !leases.is_empty();
+    let dhcp = leases.lines().filter_map(|line| {
+        let fields = line.split_whitespace().collect::<Vec<_>>();
+        Some(json!({"mac":evidence_mac(*fields.get(1)?)?,"ip":*fields.get(2)?,"source":"dhcp_lease"}))
+    }).collect::<Vec<_>>();
+    let events = async {
+        let Some(text) = bounded_local_text("logread", &["-l", "80"]).await else { return (Vec::new(), false) };
+        let rows = text.lines().filter_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            let epoch = line.split_whitespace().next().and_then(|value| value.parse::<u64>().ok());
+            let fresh = epoch.map(|value| now_epoch().saturating_sub(value) <= 120).unwrap_or(false);
+            if !fresh { return None; }
+            let mac = evidence_mac(line.split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '-')).find(|s| s.len() >= 12)?)?;
+            let state = if lower.contains("offline") || lower.contains("disconnected") || lower.contains("deauth") { "offline" }
+                else if lower.contains("online") || lower.contains("connected") || lower.contains("associated") { "online" } else { return None };
+            Some(json!({"mac":mac,"state":state,"fresh":true,"epoch":epoch,"message":line}))
+        }).collect::<Vec<_>>();
+        (rows, true)
+    };
+    let ((wireless, wireless_ok), (fdb, fdb_ok), (neighbors, neighbors_ok), (events, events_ok)) = tokio::join!(wireless, fdb, neighbors, events);
+    let sources = json!({
+        "wirelessStations": wireless, "fdb": fdb, "dhcp": dhcp,
+        "neighbors": neighbors, "events": events,
+    });
+    let successful = [wireless_ok, fdb_ok, neighbors_ok, events_ok].iter().filter(|ok| **ok).count();
+    let coverage = if successful == 0 { "failed" } else if successful == 4 && dhcp_ok { "complete" } else { "partial" };
+    json!({"coverage":coverage,"observedAt":now_epoch(),"sources":{
+        "userList":"ok","wireless":if wireless_ok{"ok"}else{"unavailable"},"fdb":if fdb_ok{"ok"}else{"unavailable"},
+        "dhcp":if dhcp_ok{"ok"}else{"unavailable"},"neighbors":if neighbors_ok{"ok"}else{"unavailable"},"events":if events_ok{"ok"}else{"unavailable"}
+    },"evidence":sources})
 }
 
 fn normalize_mac(value: &str) -> String {
@@ -2349,21 +2494,123 @@ fn event_payload(event: &str, mac: &str, device: &Value) -> Value {
     Value::Object(body)
 }
 
-fn queue_device_events(state: &mut AgentState, new: &BTreeMap<String, Value>) {
-    let online_events = new
-        .iter()
-        .filter(|(mac, _)| !state.devices.contains_key(*mac))
-        .map(|(mac, device)| event_payload("online", mac, device))
-        .collect::<Vec<_>>();
-    let offline_events = state
-        .devices
-        .iter()
-        .filter(|(mac, _)| !new.contains_key(*mac))
-        .map(|(mac, device)| event_payload("offline", mac, device))
-        .collect::<Vec<_>>();
+fn queue_device_events(state: &mut AgentState, user_list: &Value) {
+    let mut observed = BTreeMap::new();
+    let list_scope = user_list.get("list").or_else(|| user_list.get("user_list")).or_else(|| user_list.get("userList")).unwrap_or(user_list);
+    find_devices(list_scope, &mut observed);
+    let collection = user_list.get("terminalCollection").unwrap_or(&Value::Null);
+    let evidence = collection.get("evidence").unwrap_or(&Value::Null);
+    let strict_firmware_presence = collection.get("strictFirmwarePresence").and_then(Value::as_bool).unwrap_or(false);
+    let wireless = evidence.get("wirelessStations").and_then(Value::as_array).cloned().unwrap_or_default();
+    let fdb = evidence.get("fdb").and_then(Value::as_array).cloned().unwrap_or_default();
+    let neighbors = evidence.get("neighbors").and_then(Value::as_array).cloned().unwrap_or_default();
+    let events = evidence.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
+    let has_evidence = |rows: &[Value], mac: &str| rows.iter().any(|row| device_mac(row.as_object().cloned().unwrap_or_default()).as_deref() == Some(mac));
+    let sources = collection.get("sources").unwrap_or(&Value::Null);
+    let supplemental_available = !wireless.is_empty() || !fdb.is_empty() || !neighbors.is_empty()
+        || ["wireless", "fdb", "neighbors"].iter().any(|name| {
+            sources.get(*name).and_then(Value::as_str) == Some("ok")
+        });
+    let previous = std::mem::take(&mut state.devices);
+    let previous_unknown = state.unknown_devices.clone();
+    let mut unknown = std::mem::take(&mut state.unknown_devices);
+    let mut new = BTreeMap::new();
+    let mut confirmed_offline = BTreeMap::new();
+    for (mac, device) in observed {
+        let state_value = ["onlineState", "online_state", "presenceState", "onlineStatus", "status", "state"].iter()
+            .find_map(|key| device.get(*key));
+        let state_name = match state_value {
+            Some(Value::String(value)) => match value.trim() {
+                "1" => "ONLINE".into(),
+                "2" => "ONLINE_UNCONFIRM".into(),
+                "3" | "4" => "OFFLINE".into(),
+                "0" => "UNKNOWN".into(),
+                _ => value.trim().to_ascii_uppercase().replace('-', "_").replace(' ', "_'),
+            },
+            Some(Value::Bool(value)) => if *value { "ONLINE".into() } else { "OFFLINE".into() },
+            Some(Value::Number(value)) => match value.as_i64().unwrap_or(-1) {
+                1 => "ONLINE".into(),
+                2 => "ONLINE_UNCONFIRM".into(),
+                3 | 4 => "OFFLINE".into(),
+                0 => "UNKNOWN".into(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        let explicit_state = matches!(state_name.as_str(),
+            "ONLINE" | "CONNECTED" | "ASSOCIATED" | "UP" | "REACHABLE" | "ACTIVE" |
+            "OFFLINE" | "DISCONNECTED" | "DOWN" | "LEFT" | "INACTIVE" |
+            "ONLINE_UNCONFIRM" | "ONLINE_UNCONFIRMED" | "UNCONFIRMED" | "UNKNOWN" | "SLEEPING" | "SLEEP" | "0" | "2" |
+            "1" | "3" | "4" | "DELETE" | "DELETED"
+        );
+        let online_field = device.get("online").and_then(|value| match value {
+            Value::Bool(flag) => Some(*flag),
+            Value::Number(number) => number.as_i64().map(|number| number != 0),
+            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" | "online" | "connected" => Some(true),
+                "0" | "false" | "no" | "off" | "offline" | "disconnected" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        });
+        let firmware_offline = matches!(state_name.as_str(), "OFFLINE" | "DISCONNECTED" | "DOWN" | "LEFT" | "INACTIVE")
+            || (!explicit_state && online_field == Some(false));
+        let firmware_online = matches!(state_name.as_str(), "ONLINE" | "CONNECTED" | "ASSOCIATED" | "UP" | "REACHABLE" | "ACTIVE")
+            || (!explicit_state && online_field == Some(true));
+        let unconfirmed = matches!(state_name.as_str(), "ONLINE_UNCONFIRM" | "ONLINE_UNCONFIRMED" | "UNCONFIRMED" | "UNKNOWN" | "SLEEPING" | "SLEEP" | "0" | "2");
+        let neighbor_reachable = neighbors.iter().any(|row| {
+            device_mac(row.as_object().cloned().unwrap_or_default()).as_deref() == Some(mac.as_str())
+                && row.get("state").and_then(Value::as_str).map(|value| value.eq_ignore_ascii_case("REACHABLE")).unwrap_or(false)
+        });
+        let strong_positive = has_evidence(&wireless, &mac) || has_evidence(&fdb, &mac) || neighbor_reachable;
+        let offline = firmware_offline && !strong_positive;
+        // A returned user_list row keeps the legacy online meaning on old and
+        // official firmware even when local evidence commands are unavailable.
+        // A failed user_list is passed in as an empty snapshot by agent_cycle.
+        let legacy_online = !explicit_state && online_field.is_none();
+        let online = strong_positive || (!offline && !unconfirmed && (
+            legacy_online || (firmware_online && (!strict_firmware_presence || !supplemental_available))
+        ));
+        if offline {
+            confirmed_offline.insert(mac.clone(), device);
+            unknown.remove(&mac);
+        } else if online {
+            new.insert(mac.clone(), device);
+            unknown.remove(&mac);
+        } else {
+            let mut pending = device;
+            pending["onlineState"] = json!("unknown");
+            pending["presenceUnknown"] = json!(true);
+            unknown.insert(mac, pending);
+        }
+    }
+    for (mac, device) in previous.clone() {
+        if new.contains_key(&mac) || confirmed_offline.contains_key(&mac) {
+            continue;
+        }
+        let mut pending = device;
+        pending["onlineState"] = json!("unknown");
+        pending["presenceUnknown"] = json!(true);
+        unknown.entry(mac).or_insert(pending);
+    }
+    let online_events = new.iter()
+        .filter(|(mac, _)| !previous.contains_key(*mac) && !previous_unknown.contains_key(*mac))
+        .map(|(mac, device)| event_payload("online", mac, device)).collect::<Vec<_>>();
+    // A missing association never generates offline. Only an explicit firmware
+    // offline enum is allowed to close the previous confirmed-online session.
+    let mut offline_events = confirmed_offline.iter()
+        .filter(|(mac, _)| previous.contains_key(*mac) && !previous_unknown.contains_key(*mac))
+        .map(|(mac, device)| event_payload("offline", mac, device)).collect::<Vec<_>>();
+    offline_events.extend(events.iter().filter(|event| event.get("state").and_then(Value::as_str) == Some("offline"))
+        .filter_map(|event| {
+            let mac = device_mac(event.as_object().cloned().unwrap_or_default())?;
+            if previous_unknown.contains_key(&mac) { return None; }
+            previous.get(&mac).map(|device| event_payload("offline", &mac, device))
+        }));
     state.pending_events.extend(online_events);
     state.pending_events.extend(offline_events);
-    state.devices = new.clone();
+    state.devices = new;
+    state.unknown_devices = unknown;
 }
 
 async fn flush_device_events(client: &Client, config: &AgentConfig, state: &mut AgentState) {
@@ -3097,10 +3344,15 @@ async fn sync_tcp_session_test(client: &Client, config: &AgentConfig) -> Result<
 }
 
 async fn agent_cycle(client: &Client, config: &AgentConfig, state: &mut AgentState) -> Result<()> {
-    let user_list = collect_user_list()?;
-    let mut current = BTreeMap::new();
-    find_devices(&user_list, &mut current);
-    queue_device_events(state, &current);
+    let user_list = match collect_user_list().await {
+        Ok(value) => value,
+        Err(error) => {
+            log_limited(config, state, "WARN", "terminal-user-list", &format!("terminal inventory unavailable: {error:#}"));
+            json!({"list":[],"total":0,"terminalCollection":{"coverage":"failed","observedAt":now_epoch(),
+                "sources":{"userList":"failed"},"evidence":{}}})
+        }
+    };
+    queue_device_events(state, &user_list);
     post_json(client, config, "/hook/ruijie/devices", &user_list).await?;
     flush_device_events(client, config, state).await;
     post_json(client, config, "/api/router/push", &router_snapshot(config)).await?;
@@ -3404,6 +3656,69 @@ pub fn print_status(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod local_telemetry_tests {
     use super::*;
+
+    fn terminal_payload(row: Value, coverage: &str, evidence: Value) -> Value {
+        json!({"list":[row],"terminalCollection":{"coverage":coverage,"evidence":evidence}})
+    }
+
+    #[test]
+    fn terminal_absence_and_unconfirmed_state_never_generate_offline() {
+        let mac = "02:11:22:33:44:55";
+        let mut state = AgentState::default();
+        queue_device_events(&mut state, &terminal_payload(json!({"mac":mac,"status":"ONLINE"}), "partial", json!({})));
+        state.pending_events.clear();
+        for coverage in ["partial", "failed"] {
+            queue_device_events(&mut state, &terminal_payload(json!({"mac":mac,"status":"ONLINE_UNCONFIRM"}), coverage, json!({})));
+            queue_device_events(&mut state, &json!({"list":[],"terminalCollection":{"coverage":coverage,"evidence":{}}}));
+        }
+        assert!(state.pending_events.is_empty());
+    }
+
+    #[test]
+    fn terminal_explicit_offline_and_wireless_evidence_are_capability_driven() {
+        let mac = "02:11:22:33:44:55";
+        let mut state = AgentState::default();
+        let evidence = json!({"wirelessStations":[{"mac":mac,"associated":true}]});
+        queue_device_events(&mut state, &terminal_payload(json!({"mac":mac}), "failed", evidence));
+        assert!(state.devices.contains_key(mac));
+        state.pending_events.clear();
+        queue_device_events(&mut state, &terminal_payload(json!({"mac":mac,"status":"OFFLINE"}), "complete", json!({})));
+        assert_eq!(state.pending_events[0]["event"], "offline");
+    }
+
+    #[test]
+    fn terminal_new_firmware_online_without_evidence_is_unknown() {
+        let mac = "02:11:22:33:44:55";
+        let mut state = AgentState::default();
+        let payload = json!({"list":[{"mac":mac,"status":"ONLINE"}],
+            "terminalCollection":{"coverage":"partial","sources":{"wireless":"ok","fdb":"ok"},"evidence":{}}});
+        queue_device_events(&mut state, &payload);
+        assert!(!state.devices.contains_key(mac));
+        assert!(state.unknown_devices.contains_key(mac));
+        assert!(state.pending_events.is_empty());
+    }
+
+    #[test]
+    fn terminal_unknown_recovery_does_not_emit_duplicate_online() {
+        let mac = "02:11:22:33:44:55";
+        let mut state = AgentState::default();
+        queue_device_events(&mut state, &terminal_payload(json!({"mac":mac,"status":"ONLINE"}), "partial", json!({})));
+        state.pending_events.clear();
+        queue_device_events(&mut state, &json!({"list":[],"terminalCollection":{"coverage":"partial","evidence":{}}}));
+        assert!(state.unknown_devices.contains_key(mac));
+        assert!(state.pending_events.is_empty());
+        queue_device_events(&mut state, &terminal_payload(json!({"mac":mac,"status":"ONLINE"}), "partial", json!({})));
+        assert!(state.devices.contains_key(mac));
+        assert!(!state.unknown_devices.contains_key(mac));
+        assert!(state.pending_events.is_empty());
+    }
+
+    #[test]
+    fn terminal_mac_evidence_rejects_malformed_values() {
+        assert!(evidence_mac("02:11:22:33:44:55").is_some());
+        assert!(evidence_mac("02-11-22-33-44-55").is_some());
+        assert!(evidence_mac("not-a-mac").is_none());
+    }
 
     #[test]
     fn agent_wan_capability_advertises_real_lines_and_clears_failures() {

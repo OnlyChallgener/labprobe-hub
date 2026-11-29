@@ -129,7 +129,7 @@ class DurableDeviceHistory:
         days = root["days"]
         day_row = days.get(day) if isinstance(days.get(day), dict) else {}
         entries = day_row.get("devices") if isinstance(day_row.get("devices"), dict) else {}
-        current = _device_map(self.hub, online)
+        current = _device_map(self.hub, [d for d in online if d.get("online") is True])
 
         for mac, dev in current.items():
             entry = entries.get(mac) if isinstance(entries.get(mac), dict) else {}
@@ -155,18 +155,12 @@ class DurableDeviceHistory:
             if mac in current:
                 continue
             entry = entries.get(mac) if isinstance(entries.get(mac), dict) else {}
-            entry["mac"] = mac
-            entry["name"] = _clean(self.hub, old.get("name")) or _clean(self.hub, entry.get("name")) or mac
-            entry["ip"] = _clean(self.hub, old.get("ip") or old.get("lastIp")) or _clean(self.hub, entry.get("ip"))
-            entry["online"] = False
-            entry["onlineSince"] = _clean(self.hub, old.get("onlineSince")) or _clean(self.hub, entry.get("onlineSince"))
-            entry["lastSeenAt"] = _clean(self.hub, old.get("lastSeenAt")) or _clean(self.hub, entry.get("lastSeenAt"))
-            entry["offlineAt"] = stamp
-            entry["onlineDurationSec"] = max(
-                _integer(entry.get("onlineDurationSec")),
-                _integer(old.get("todayOnlineDurationSec")),
-            )
-            entries[mac] = entry
+            # Missing from a partial/failed sample is unknown, not an offline
+            # interval. Only a firmware-confirmed transition may close presence.
+            if old.get("onlineState") == "offline":
+                entry["online"] = False
+                entry["offlineAt"] = _clean(self.hub, old.get("offlineAt")) or stamp
+                entries[mac] = entry
 
         day_row.update({"date": day, "updatedAt": stamp, "devices": entries})
         days[day] = day_row
@@ -244,8 +238,10 @@ class DurableDeviceHistory:
                 previous_state = {"online": [], "watched": [], "updatedAt": None}
             previous_rows = previous_state.get("online") if isinstance(previous_state.get("online"), list) else []
             previous_online = _device_map(self.hub, previous_rows)
+            payload_collection = payload.get("terminalCollection") or payload.get("terminal_collection") or {} if isinstance(payload, dict) else {}
+            coverage = _clean(self.hub, payload_collection.get("coverage")) if isinstance(payload_collection, dict) else ""
 
-            if not online and previous_online:
+            if not online and previous_online and coverage != "failed":
                 self.empty_streak += 1
                 if self.empty_streak < EMPTY_CONFIRMATIONS:
                     self._save_health(accepted=False, count=0, error="empty snapshot awaiting confirmation")
@@ -268,35 +264,36 @@ class DurableDeviceHistory:
             hydrated: List[Dict[str, Any]] = []
             for dev in online:
                 current = self.hub.hydrate_device_with_archive(dev, archive)
-                current["online"] = True
-                current["lastSeenAt"] = stamp
-                current["offlineAt"] = None
+                state = current.get("onlineState") or ("online" if current.get("online") is True else "offline" if current.get("online") is False else "unknown")
+                current["onlineState"] = state
+                current["online"] = True if state == "online" else False if state == "offline" else None
+                if current["online"] is True:
+                    current["lastSeenAt"] = current.get("observedAt") or stamp
+                    current["offlineAt"] = None
                 hydrated.append(current)
-            hydrated = self.hub.attach_hub_local_ipv6_to_nas_devices(hydrated)
-            current_online = _device_map(self.hub, hydrated)
-
-            for mac, dev in current_online.items():
-                if mac not in previous_online:
-                    self._add_transition_event("device_online", dev, stamp)
+            # Samples that cannot establish a terminal's absence must retain it
+            # as unknown instead of manufacturing an offline transition.
             for mac, old in previous_online.items():
-                if mac in current_online:
+                if mac in _device_map(self.hub, hydrated):
                     continue
-                offline = dict(old)
-                offline["online"] = False
-                offline["lastIp"] = _clean(self.hub, old.get("ip") or old.get("lastIp"))
-                offline["ip"] = None
-                offline["offlineAt"] = stamp
-                offline["lastChangedAt"] = stamp
-                # Keep the duration accumulated while the terminal was online;
-                # it is needed by the offline card and the traffic ranking.
-                offline["todayOnlineDurationSec"] = _integer(old.get("todayOnlineDurationSec"))
-                offline["todayOnlineDurationText"] = _clean(
-                    self.hub,
-                    old.get("todayOnlineDurationText"),
-                ) or self.hub.human_duration(offline["todayOnlineDurationSec"])
-                offline["todayOnlineDate"] = _clean(self.hub, old.get("todayOnlineDate")) or now.date().isoformat()
-                self._add_transition_event("device_offline", offline, stamp, old)
-                self.hub.archive_device_snapshot(offline)
+                if old.get("onlineState") == "offline":
+                    continue
+                unknown = dict(old)
+                unknown.update({"online": None, "onlineState": "unknown", "ip": None,
+                                "lastIp": _clean(self.hub, old.get("ip") or old.get("lastIp"))})
+                hydrated.append(self.hub.hydrate_device_with_archive(unknown, archive))
+            hydrated = self.hub.attach_hub_local_ipv6_to_nas_devices(hydrated)
+            current_rows = _device_map(self.hub, hydrated)
+            active_online = {mac: dev for mac, dev in current_rows.items() if dev.get("online") is True}
+            confirmed_offline = {mac: dev for mac, dev in current_rows.items() if dev.get("online") is False}
+
+            for mac, dev in active_online.items():
+                if mac not in previous_online or previous_online[mac].get("online") is not True:
+                    self._add_transition_event("device_online", dev, stamp)
+            for mac, dev in confirmed_offline.items():
+                old = previous_online.get(mac)
+                if old and old.get("online") is True and old.get("onlineState") != "unknown":
+                    self._add_transition_event("device_offline", dev, stamp, old)
 
             for dev in hydrated:
                 self.hub.archive_device_snapshot(dev)
@@ -305,9 +302,12 @@ class DurableDeviceHistory:
             devices_state = {
                 "source": "labrelay_durable_snapshot",
                 "updatedAt": stamp,
-                "onlineDeviceCount": len(hydrated),
+                "onlineDeviceCount": len(active_online),
+                "unknownDeviceCount": sum(1 for d in hydrated if d.get("onlineState") == "unknown"),
+                "collection": {"coverage": coverage or "partial", "userList": "failed" if coverage == "failed" else "ok"},
                 "total": total,
-                "online": hydrated,
+                "online": list(active_online.values()),
+                "all": hydrated,
                 "watched": watched,
             }
             self.hub.save_json(self.hub.DEVICES_FILE, devices_state)
@@ -319,18 +319,18 @@ class DurableDeviceHistory:
             state["router"].update({
                 "name": self.hub.primary_router_name(),
                 "mode": "labrelay_durable_snapshot",
-                "onlineDeviceCount": len(hydrated),
+                "onlineDeviceCount": len(active_online),
                 "total": total,
                 "devicesUpdatedAt": stamp,
             })
             state["devices"] = watched
             state["updatedAt"] = stamp
             self.hub.save_json(self.hub.STATE_FILE, state)
-            self._update_rollup(hydrated, previous_online, now)
-            self._save_health(accepted=True, count=len(hydrated))
+            self._update_rollup(list(active_online.values()), previous_online, now)
+            self._save_health(accepted=True, count=len(active_online))
             return {
                 "accepted": True,
-                "onlineDeviceCount": len(hydrated),
+                "onlineDeviceCount": len(active_online),
                 "watchedCount": len(watched),
                 "updatedAt": stamp,
             }
