@@ -14,7 +14,6 @@ import copy
 import hashlib
 import ipaddress
 import json
-import logging
 import os
 import re
 import threading
@@ -26,23 +25,6 @@ from typing import Any, Callable, Dict, Iterable, List, Optional
 from flask import Blueprint, jsonify, request
 
 import router_rpc
-
-logger = logging.getLogger("stun_service")
-
-
-def _load_hub_document(hub: Any, path: Path, default: Any) -> Any:
-    # STUN reconciliation has its own lock; use SQLite's document lock rather
-    # than waiting behind unrelated legacy requests.
-    store = getattr(hub, "STORE", None)
-    return store.load(path, default) if store is not None else hub.load_json(path, default)
-
-
-def _save_hub_document(hub: Any, path: Path, value: Any) -> None:
-    store = getattr(hub, "STORE", None)
-    if store is not None:
-        store.save(path, value)
-    else:
-        hub.save_json(path, value)
 
 
 SERVICE_TEMPLATES = {
@@ -94,17 +76,6 @@ STUN_NATIVE_MAPPING_FIELDS = (
     "targetPort",
     "transportProtocol",
     "forwardMode",
-)
-
-# Router payload fields controlled by LabProbe. Firmware-added read-only
-# metadata (stats, timestamps, counters, future fields) is deliberately absent.
-STUN_NATIVE_CONTROLLED_FIELDS = (
-    "ruleName", "src", "srcIp", "srcPort", "destIp", "destPort", "proto",
-)
-STUN_FIREWALL_CONTROLLED_FIELDS = (
-    "ruleName", "direction", "ipVersion", "proto", "srcIP", "destIP",
-    "srcPort", "destPort", "target", "enable", "ipv6SuffixSrc",
-    "ipv6SuffixDest", "inIface", "outIface",
 )
 
 
@@ -159,22 +130,13 @@ def _stun_server(protocol: str) -> str:
     return DEFAULT_STUN_TCP_SERVER if protocol == "TCP" else DEFAULT_STUN_UDP_SERVER
 
 
-def _rule_fingerprint(row: Dict[str, Any], controlled_fields: Iterable[str]) -> str:
-    data = {field: row.get(field, "") for field in controlled_fields}
+def _rule_fingerprint(row: Dict[str, Any]) -> str:
+    data = {
+        str(key): value
+        for key, value in row.items()
+        if str(key) not in {"stats", "uuid", "wanId"}
+    }
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
-
-
-def _native_fingerprint(row: Dict[str, Any]) -> str:
-    return _rule_fingerprint(row, STUN_NATIVE_CONTROLLED_FIELDS)
-
-
-def _firewall_fingerprint(row: Dict[str, Any], wan_id: str = "wan") -> str:
-    normalized = dict(row)
-    # Older firmware omitted inIface on the primary WAN. Treat only that exact
-    # legacy shape as `wan`; a secondary WAN must always be explicit.
-    if _wan_id(wan_id) == "wan" and not _text(row.get("inIface")):
-        normalized["inIface"] = "wan"
-    return _rule_fingerprint(normalized, STUN_FIREWALL_CONTROLLED_FIELDS)
 
 
 def _rule_fingerprint_legacy(row: Dict[str, Any]) -> str:
@@ -201,29 +163,6 @@ def _runtime_projection(rule: Dict[str, Any]) -> Dict[str, Any]:
     return {field: rule.get(field) for field in STUN_RUNTIME_FIELDS}
 
 
-def _stun_public_status(hub: Any, router: str, record: Dict[str, Any], now: int) -> Dict[str, Any]:
-    presence_fn = getattr(hub, "agent_presence_snapshot", None)
-    try:
-        presence = presence_fn(router) if callable(presence_fn) else {}
-    except Exception:
-        presence = {}
-    presence = presence if isinstance(presence, dict) else {}
-    payload = record.get("status") if isinstance(record.get("status"), dict) else {}
-    received_epoch = _int(record.get("receivedEpoch"))
-    age = max(0, now - received_epoch) if received_epoch else None
-    fresh = age is not None and age <= 35 and payload.get("ok") is not False
-    daemon_healthy = (payload.get("ok") is True and payload.get("relayDaemonHealthy") is not False) if received_epoch else None
-    return {
-        "agentOnline": presence.get("agentOnline") is True,
-        "agentLastSeenAt": _text(presence.get("agentLastSeenAt")),
-        "agentLastSeenEpoch": _int(presence.get("agentLastSeenEpoch")) or None,
-        "stunStatusFresh": fresh,
-        "stunStatusAgeSeconds": age,
-        "relayDaemonHealthy": daemon_healthy,
-        "stunStatusError": _text(payload.get("error")),
-    }
-
-
 def _same_runtime(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     return _runtime_projection(left) == _runtime_projection(right)
 
@@ -234,6 +173,7 @@ class StunService:
         self.client = client
         self.controller = router_rpc.RouterController(client)
         self.lock = threading.RLock()
+        self.reconcile_lock = threading.RLock()
         self.rules_path = Path(hub.DATA_DIR) / "stun_rules.json"
         self.commands_path = Path(hub.DATA_DIR) / "stun_commands.json"
         self.status_path = Path(hub.DATA_DIR) / "stun_router_status.json"
@@ -244,7 +184,7 @@ class StunService:
         self._migrate_legacy_tcp_server()
 
     def _document(self) -> Dict[str, Any]:
-        raw = _load_hub_document(self.hub, self.rules_path, {"revision": 0, "rules": []})
+        raw = self.hub.load_json(self.rules_path, {"revision": 0, "rules": []})
         if not isinstance(raw, dict):
             raw = {}
         rules = []
@@ -271,7 +211,7 @@ class StunService:
             "updatedAt": _now_text(),
             "rules": [dict(row) for row in rows],
         }
-        _save_hub_document(self.hub, self.rules_path, document)
+        self.hub.save_json(self.rules_path, document)
         return document
 
     def _migrate_legacy_tcp_server(self) -> None:
@@ -411,11 +351,11 @@ class StunService:
         return [dict(row) for row in raw.get("commands", []) if isinstance(row, dict)] if isinstance(raw, dict) else []
 
     def _command_document(self) -> Dict[str, Any]:
-        raw = _load_hub_document(self.hub, self.commands_path, {"commands": []})
+        raw = self.hub.load_json(self.commands_path, {"commands": []})
         return copy.deepcopy(raw) if isinstance(raw, dict) else {"commands": []}
 
     def _save_commands(self, commands: Iterable[Dict[str, Any]]) -> None:
-        _save_hub_document(self.hub, self.commands_path, {"commands": [dict(row) for row in commands]})
+        self.hub.save_json(self.commands_path, {"commands": [dict(row) for row in commands]})
 
     @staticmethod
     def _compact_commands(commands: Iterable[Dict[str, Any]], terminal_limit: int = 100) -> List[Dict[str, Any]]:
@@ -510,7 +450,7 @@ class StunService:
             raise ValueError("所选 WAN 线路暂不可用或 Relay 尚不支持 STUN 线路绑定")
 
     def _status_record(self) -> Dict[str, Any]:
-        raw = _load_hub_document(self.hub, self.status_path, {})
+        raw = self.hub.load_json(self.status_path, {})
         return raw if isinstance(raw, dict) else {}
 
     def _reported_rules(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
@@ -530,7 +470,7 @@ class StunService:
         return {rule_id: row["runtime"] for rule_id, row in self._reported_rules().items()}
 
     def _history(self) -> Dict[str, List[Dict[str, Any]]]:
-        raw = _load_hub_document(self.hub, self.history_path, {})
+        raw = self.hub.load_json(self.history_path, {})
         return {str(key): list(value) for key, value in raw.items() if isinstance(value, list)} if isinstance(raw, dict) else {}
 
     def _remember_endpoint(self, rule: Dict[str, Any] | str, runtime: Dict[str, Any]) -> None:
@@ -544,37 +484,58 @@ class StunService:
             return
         history = self._history()
         rows = [row for row in history.get(rule_id, []) if isinstance(row, dict)]
-        updated_at = _int(runtime.get("mappingUpdatedAt")) or None
-        same_head = bool(rows) and _text(rows[0].get("endpoint")) == endpoint and _text(rows[0].get("wanId")) == _wan_id(rule.get("wanId"))
-        if not same_head:
+        if not rows or _text(rows[0].get("endpoint")) != endpoint or _text(rows[0].get("wanId")) != _wan_id(rule.get("wanId")):
             rows.insert(0, {
                 "endpoint": endpoint,
-                "updatedAt": updated_at,
+                "updatedAt": _int(runtime.get("mappingUpdatedAt")) or _now(),
                 "protocol": _text(runtime.get("transportProtocol") or rule.get("transportProtocol")),
                 "wanId": _wan_id(rule.get("wanId")),
             })
-        elif updated_at is not None and not _int(rows[0].get("updatedAt")):
-            # A later report can supply the real mapping time. Never substitute
-            # Hub receive time for an unknown Relay mapping timestamp.
-            rows[0]["updatedAt"] = updated_at
         history[rule_id] = rows[:3]
-        _save_hub_document(self.hub, self.history_path, history)
+        self.hub.save_json(self.history_path, history)
+
+    def _remember_endpoints(self, rules: List[Dict[str, Any]], runtime: Dict[str, Dict[str, Any]]) -> None:
+        history = self._history()
+        changed = False
+        for rule in rules:
+            rule_id = _text(rule.get("id"))
+            current = runtime.get(rule_id, {})
+            endpoint = _text(current.get("publicEndpoint"))
+            if not endpoint or _runtime_wan_error(rule, current):
+                continue
+            rows = [row for row in history.get(rule_id, []) if isinstance(row, dict)]
+            updated_at = _int(current.get("mappingUpdatedAt")) or None
+            same_head = bool(rows) and _text(rows[0].get("endpoint")) == endpoint and _text(rows[0].get("wanId")) == _wan_id(rule.get("wanId"))
+            if not same_head:
+                rows.insert(0, {
+                    "endpoint": endpoint,
+                    "updatedAt": updated_at,
+                    "protocol": _text(current.get("transportProtocol") or rule.get("transportProtocol")),
+                    "wanId": _wan_id(rule.get("wanId")),
+                })
+                changed = True
+            elif updated_at is not None and not _int(rows[0].get("updatedAt")):
+                rows[0]["updatedAt"] = updated_at
+                changed = True
+            history[rule_id] = rows[:3]
+        if changed:
+            self.hub.save_json(self.history_path, history)
 
     def _firewall_bindings(self) -> Dict[str, Dict[str, Any]]:
-        raw = _load_hub_document(self.hub, self.firewall_path, {})
+        raw = self.hub.load_json(self.firewall_path, {})
         rows = raw.get("rules", {}) if isinstance(raw, dict) else {}
         return {str(key): dict(value) for key, value in rows.items() if isinstance(value, dict)} if isinstance(rows, dict) else {}
 
     def _save_firewall_bindings(self, rows: Dict[str, Dict[str, Any]]) -> None:
-        _save_hub_document(self.hub, self.firewall_path, {"updatedAt": _now_text(), "rules": rows})
+        self.hub.save_json(self.firewall_path, {"updatedAt": _now_text(), "rules": rows})
 
     def _native_mapping_bindings(self) -> Dict[str, Dict[str, Any]]:
-        raw = _load_hub_document(self.hub, self.native_mapping_path, {})
+        raw = self.hub.load_json(self.native_mapping_path, {})
         rows = raw.get("rules", {}) if isinstance(raw, dict) else {}
         return {str(key): dict(value) for key, value in rows.items() if isinstance(value, dict)} if isinstance(rows, dict) else {}
 
     def _save_native_mapping_bindings(self, rows: Dict[str, Dict[str, Any]]) -> None:
-        _save_hub_document(self.hub, self.native_mapping_path, {"updatedAt": _now_text(), "rules": rows})
+        self.hub.save_json(self.native_mapping_path, {"updatedAt": _now_text(), "rules": rows})
 
     def _reconcile_native_mapping_fingerprints(self) -> None:
         """Refresh legacy fingerprints only when every forwarding field still matches."""
@@ -597,7 +558,7 @@ class StunService:
             existing = self._find_native_mapping(current, expected["ruleName"])
             if existing is None or not self._native_mapping_matches(existing, expected):
                 continue
-            current_fingerprint = _native_fingerprint(existing)
+            current_fingerprint = _rule_fingerprint(existing)
             legacy_fingerprint = _rule_fingerprint_legacy(existing)
             if fingerprint == current_fingerprint or fingerprint != legacy_fingerprint:
                 continue
@@ -671,9 +632,9 @@ class StunService:
                 lambda: self.client.native_port_mapping(True),
             )
             restored = self._find_native_mapping(verified.get("data", {}), rule_name)
-            if restored is None or _native_fingerprint(restored) != _native_fingerprint(old_row):
+            if restored is None or _rule_fingerprint(restored) != _rule_fingerprint(old_row):
                 raise RuntimeError("旧路由器端口映射恢复后未能确认")
-        elif old_row is not None and existing is not None and _native_fingerprint(existing) != _native_fingerprint(old_row):
+        elif old_row is not None and existing is not None and _rule_fingerprint(existing) != _rule_fingerprint(old_row):
             verified = self.controller.write_and_verify(
                 "native-portmap",
                 lambda: self.client.rpc("devConfig.update", "port_mapping", {
@@ -683,11 +644,11 @@ class StunService:
                 lambda: self.client.native_port_mapping(True),
             )
             restored = self._find_native_mapping(verified.get("data", {}), rule_name)
-            if restored is None or _native_fingerprint(restored) != _native_fingerprint(old_row):
+            if restored is None or _rule_fingerprint(restored) != _rule_fingerprint(old_row):
                 raise RuntimeError("旧路由器端口映射回滚后未能确认")
         self._save_native_mapping_bindings(copy.deepcopy(snapshot.get("bindings", {})))
 
-    def ensure_native_mapping(self, rule: Dict[str, Any]) -> Dict[str, Any]:
+    def ensure_native_mapping(self, rule: Dict[str, Any], current: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Create/update the one fixed TCP map owned by this STUN rule.
 
         The saved fingerprint prevents us from overwriting a router rule the
@@ -699,25 +660,13 @@ class StunService:
         expected = self._expected_native_mapping(rule)
         bindings = self._native_mapping_bindings()
         binding = bindings.get(rule["id"], {})
-        current = self.client.native_port_mapping(True)
+        if current is None:
+            current = self.client.native_port_mapping(True)
         existing = self._find_native_mapping(current, expected["ruleName"])
         if existing:
-            if not binding.get("fingerprint"):
-                # A same-name native map without an ownership receipt is
-                # read-only evidence. Never adopt, update, or later delete it.
-                if self._native_mapping_matches(existing, expected):
-                    return {"owner": "untracked", "state": "ready", "ruleName": expected["ruleName"], "message": "沿用内容一致的现有原生映射；不接管或删除该映射"}
-                return {"owner": "untracked", "state": "manual_change", "message": "检测到同名但不属于 LabProbe 的原生映射，未接管"}
-            current_fingerprint = _native_fingerprint(existing)
-            if binding["fingerprint"] != current_fingerprint:
+            current_fingerprint = _rule_fingerprint(existing)
+            if binding.get("fingerprint") and binding["fingerprint"] != current_fingerprint:
                 legacy_fingerprint = _rule_fingerprint_legacy(existing)
-                if _text(binding.get("state")) != "manual_change" and self._native_mapping_matches(existing, expected):
-                    # Safe migration from the old whole-row fingerprint or a
-                    # firmware metadata-only change. Controlled fields match.
-                    result = {"state": "ready", "ruleName": expected["ruleName"], "fingerprint": current_fingerprint}
-                    bindings[rule["id"]] = {**binding, **result}
-                    self._save_native_mapping_bindings(bindings)
-                    return result
                 if binding["fingerprint"] == legacy_fingerprint and self._native_mapping_matches(existing, expected):
                     result = {"state": "ready", "ruleName": expected["ruleName"], "fingerprint": current_fingerprint}
                     bindings[rule["id"]] = result
@@ -742,7 +691,7 @@ class StunService:
                     bindings[rule["id"]] = {**binding, **result}
                     self._save_native_mapping_bindings(bindings)
                     return result
-            result = {"state": "ready", "ruleName": expected["ruleName"], "fingerprint": _native_fingerprint(existing)}
+            result = {"state": "ready", "ruleName": expected["ruleName"], "fingerprint": _rule_fingerprint(existing)}
             bindings[rule["id"]] = result
             self._save_native_mapping_bindings(bindings)
             return result
@@ -757,7 +706,7 @@ class StunService:
             bindings[rule["id"]] = {**binding, **result}
             self._save_native_mapping_bindings(bindings)
             return result
-        result = {"state": "ready", "ruleName": expected["ruleName"], "fingerprint": _native_fingerprint(created)}
+        result = {"state": "ready", "ruleName": expected["ruleName"], "fingerprint": _rule_fingerprint(created)}
         bindings[rule["id"]] = result
         self._save_native_mapping_bindings(bindings)
         return result
@@ -769,7 +718,7 @@ class StunService:
             return
         current = self.client.native_port_mapping(True)
         row = self._find_native_mapping(current, _text(binding.get("ruleName")))
-        if row and binding.get("fingerprint") != _native_fingerprint(row):
+        if row and binding.get("fingerprint") != _rule_fingerprint(row):
             raise ValueError("路由器端口映射已被手动修改；为避免误删，未停止穿透")
         if row:
             self.controller.write_and_verify(
@@ -817,13 +766,7 @@ class StunService:
 
     @staticmethod
     def _firewall_matches(row: Dict[str, Any], expected: Dict[str, Any]) -> bool:
-        for key, value in expected.items():
-            actual = _text(row.get(key))
-            if key == "inIface" and _text(value) == "wan" and not actual:
-                continue
-            if actual != _text(value):
-                return False
-        return True
+        return all(_text(row.get(key)) == _text(value) for key, value in expected.items())
 
     def ensure_firewall(self, rule: Dict[str, Any]) -> Dict[str, Any]:
         expected = self._expected_firewall(rule)
@@ -860,19 +803,13 @@ class StunService:
                 self._save_firewall_bindings(bindings)
                 return result
         if existing:
-            wan_id = _wan_id(rule.get("wanId"))
-            current_fingerprint = _firewall_fingerprint(existing, wan_id)
-            if binding.get("fingerprint") and binding["fingerprint"] != current_fingerprint:
-                if not self._firewall_matches(existing, expected):
-                    return {"state": "manual_change", "message": "已检测到防火墙规则被手动修改"}
-                # Controlled fields still match: migrate legacy whole-row
-                # fingerprints and ignore firmware-added read-only metadata.
+            if binding.get("fingerprint") and binding["fingerprint"] != _rule_fingerprint(existing):
+                return {"state": "manual_change", "message": "已检测到防火墙规则被手动修改"}
             if not self._firewall_matches(existing, expected):
                 return {"state": "verify_failed", "message": "防火墙规则回读与穿透规则不一致"}
-            receipt = {"owner": owner, "uuid": _text(existing.get("uuid")), "fingerprint": current_fingerprint, "wanId": wan_id}
-            bindings[rule["id"]] = receipt
+            bindings[rule["id"]] = {"owner": owner, "uuid": _text(existing.get("uuid")), "fingerprint": _rule_fingerprint(existing)}
             self._save_firewall_bindings(bindings)
-            return {"state": "ready", **receipt}
+            return {"state": "ready", "uuid": _text(existing.get("uuid")), "fingerprint": _rule_fingerprint(existing)}
         if _int(current.get("maxLen"), 20) and len(current.get("list", [])) >= _int(current.get("maxLen"), 20):
             return {"state": "full", "message": "路由器防火墙规则已满"}
         written = self.controller.write_and_verify(
@@ -884,10 +821,9 @@ class StunService:
         created = next((dict(row) for row in verified.get("list", []) if isinstance(row, dict) and self._firewall_matches(row, expected)), None)
         if not created or not _text(created.get("uuid")):
             return {"state": "verify_failed", "message": "防火墙规则创建后未能确认"}
-        receipt = {"owner": owner, "uuid": _text(created.get("uuid")), "fingerprint": _firewall_fingerprint(created, _wan_id(rule.get("wanId"))), "wanId": _wan_id(rule.get("wanId"))}
-        bindings[rule["id"]] = receipt
+        bindings[rule["id"]] = {"owner": owner, "uuid": _text(created.get("uuid")), "fingerprint": _rule_fingerprint(created)}
         self._save_firewall_bindings(bindings)
-        return {"state": "ready", **receipt}
+        return {"state": "ready", "uuid": _text(created.get("uuid")), "fingerprint": _rule_fingerprint(created)}
 
     def remove_firewall(self, rule_id: str) -> None:
         bindings = self._firewall_bindings()
@@ -896,12 +832,11 @@ class StunService:
             return
         current = self.client.firewall(True)
         row = self._find_firewall(current, _text(binding.get("uuid")))
-        current_fingerprint = _firewall_fingerprint(row, _wan_id(binding.get("wanId"))) if row else None
-        if row and binding.get("fingerprint") != current_fingerprint:
+        if row and binding.get("fingerprint") != _rule_fingerprint(row):
             bindings[rule_id] = {**binding, "state": "manual_change", "message": "防火墙规则已被手动修改；为避免误删，未移除"}
             self._save_firewall_bindings(bindings)
             return
-        if row and binding.get("fingerprint") == current_fingerprint:
+        if row and binding.get("fingerprint") == _rule_fingerprint(row):
             self.controller.write_and_verify("firewall", lambda: self.client.rpc("devConfig.del", "ip_firewall", {"uuid": [_text(row.get("uuid"))]}), lambda: self.client.firewall(True))
         bindings.pop(rule_id, None)
         self._save_firewall_bindings(bindings)
@@ -928,7 +863,7 @@ class StunService:
             if current_uuid:
                 current = self.client.firewall(True)
                 created = self._find_firewall(current, current_uuid)
-                if created is not None and _text(current_binding.get("fingerprint")) == _firewall_fingerprint(created, _wan_id(current_binding.get("wanId"))):
+                if created is not None and _text(current_binding.get("fingerprint")) == _rule_fingerprint(created):
                     verified = self.controller.write_and_verify(
                         "firewall",
                         lambda: self.client.rpc("devConfig.del", "ip_firewall", {"uuid": [current_uuid]}),
@@ -948,16 +883,14 @@ class StunService:
                     lambda: self.client.firewall(True),
                 )
                 rows = verified.get("data", {}).get("list", [])
-                wan_id = _wan_id(bindings.get(rule_id, {}).get("wanId"))
-                expected_fingerprint = _firewall_fingerprint(payload, wan_id)
                 restored = next(
-                    (dict(row) for row in rows if isinstance(row, dict) and _firewall_fingerprint(row, wan_id) == expected_fingerprint),
+                    (dict(row) for row in rows if isinstance(row, dict) and _rule_fingerprint(row) == _rule_fingerprint(payload)),
                     None,
                 )
                 if restored is None or not _text(restored.get("uuid")):
                     raise RuntimeError("旧防火墙规则恢复后未能确认")
                 binding = dict(bindings.get(rule_id, {}))
-                binding.update({"uuid": _text(restored.get("uuid")), "fingerprint": _firewall_fingerprint(restored, wan_id), "wanId": wan_id})
+                binding.update({"uuid": _text(restored.get("uuid")), "fingerprint": _rule_fingerprint(restored)})
                 bindings[rule_id] = binding
         self._save_firewall_bindings(bindings)
 
@@ -979,10 +912,10 @@ class StunService:
         locks or IO to Router/Devices realtime.
         """
         desired_before = copy.deepcopy(
-            _load_hub_document(self.hub, self.rules_path, {"revision": 0, "rules": []})
+            self.hub.load_json(self.rules_path, {"revision": 0, "rules": []})
         )
         commands_before = self._command_document()
-        history_before = copy.deepcopy(_load_hub_document(self.hub, self.history_path, {})) if snapshot_history else None
+        history_before = copy.deepcopy(self.hub.load_json(self.history_path, {})) if snapshot_history else None
         native_before = self._snapshot_native_mapping(rule_id) if snapshot_native else None
         firewall_before = self._snapshot_firewall(rule_id) if snapshot_firewall else None
         try:
@@ -1007,7 +940,7 @@ class StunService:
                 if value is None:
                     continue
                 try:
-                    _save_hub_document(self.hub, path, copy.deepcopy(value))
+                    self.hub.save_json(path, copy.deepcopy(value))
                 except Exception as rollback_error:
                     rollback_errors.append(f"{label}: {rollback_error}")
             if rollback_errors:
@@ -1048,23 +981,6 @@ class StunService:
             except Exception:
                 # A failed router read must not turn an unverified rule green.
                 pass
-        unowned_native_rules = [
-            rule for rule in document["rules"]
-            if _bool(rule.get("enabled")) and self._is_native_forward(rule)
-            and not native_bindings.get(rule["id"], {}).get("fingerprint")
-        ]
-        observed_unowned_native = {}
-        if unowned_native_rules:
-            try:
-                snapshot = self.client.native_port_mapping(False)
-                for rule in unowned_native_rules:
-                    expected = self._expected_native_mapping(rule)
-                    existing = self._find_native_mapping(snapshot, expected["ruleName"])
-                    observed_unowned_native[rule["id"]] = bool(
-                        existing and self._native_mapping_matches(existing, expected)
-                    )
-            except Exception:
-                pass
         result = []
         for rule in document["rules"]:
             item = dict(rule)
@@ -1072,8 +988,7 @@ class StunService:
             local_rule = reported_row.get("rule", {})
             current = dict(reported_row.get("runtime", {}))
             native_binding = native_bindings.get(rule["id"], {})
-            observed_native_unowned = bool(observed_unowned_native.get(rule["id"]))
-            native_state = _text(native_binding.get("state")) or ("ready" if native_binding.get("fingerprint") or observed_native_unowned else "pending")
+            native_state = _text(native_binding.get("state")) or ("ready" if native_binding.get("fingerprint") else "pending")
             firewall_state = "not_required" if self._is_native_forward(rule) else (_text(firewall_bindings.get(rule["id"], {}).get("state")) or ("ready" if firewall_bindings.get(rule["id"], {}).get("uuid") else "pending"))
             observed_unowned = bool(observed_firewall.get(rule["id"]))
             if observed_unowned:
@@ -1083,20 +998,6 @@ class StunService:
                 firewall_state = "ready"
             actual = _text(current.get("state"))
             wan_error = _runtime_wan_error(rule, current) if actual == "mapped" else ""
-            expected_wan = _wan_id(rule.get("wanId"))
-            reported_wan = _text(current.get("wanId")).lower()
-            egress_verification = _text(current.get("egressVerification")).lower()
-            wan_verification_state = (
-                "mismatch" if reported_wan and reported_wan != expected_wan
-                else "verified" if reported_wan == expected_wan and egress_verification == "verified"
-                else "unknown"
-            )
-            wan_diagnostics = {
-                "expectedWanId": expected_wan,
-                "reportedWanId": reported_wan or None,
-                "egressVerification": egress_verification or None,
-                "state": wan_verification_state,
-            }
             if not _bool(rule.get("enabled")):
                 actual = "stopped"
             elif wan_error:
@@ -1134,9 +1035,7 @@ class StunService:
                 "firewallMessage": "防火墙规则内容匹配，但归属记录缺失；不会改动该规则" if observed_unowned else _text(firewall_bindings.get(rule["id"], {}).get("message")),
                 "firewallOwner": "untracked" if observed_unowned else (_text(firewall_bindings.get(rule["id"], {}).get("owner")) or ("" if self._is_native_forward(rule) else "labprobe-stun")),
                 "nativeMappingState": native_state,
-                "nativeMappingOwner": "untracked" if observed_native_unowned else _text(native_binding.get("owner")),
-                "nativeMappingMessage": "沿用内容一致的现有原生映射；不接管或删除该映射" if observed_native_unowned else _text(native_binding.get("message")),
-                "wanDiagnostics": wan_diagnostics,
+                "nativeMappingMessage": _text(native_binding.get("message")),
                 "syncError": _text(sync_errors.get(rule["id"])),
                 "addresses": {
                     "target": {
@@ -1177,8 +1076,7 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
             with service.lock:
                 doc = service._document()
                 status = service._status_record()
-                public_status = _stun_public_status(hub, service._router_name(), status, _now())
-                return jsonify({"ok": True, "rules": service.rows(), "revision": doc["revision"], "rulesUpdatedAt": doc["updatedAt"], "portRange": {"min": 20000, "max": 20020}, **public_status, "availableWanIds": service.available_wans()})
+                return jsonify({"ok": True, "rules": service.rows(), "revision": doc["revision"], "rulesUpdatedAt": doc["updatedAt"], "portRange": {"min": 20000, "max": 20020}, "agentOnline": _now() - _int(status.get("receivedEpoch"), 0) <= 35, "agentLastSeenAt": _text(status.get("receivedAt")), "availableWanIds": service.available_wans()})
         if (denied := app_auth()) is not None:
             return denied
         try:
@@ -1228,7 +1126,7 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
                         history = service._history()
                         if rule_id in history:
                             history.pop(rule_id, None)
-                            _save_hub_document(service.hub, service.history_path, history)
+                            service.hub.save_json(service.history_path, history)
 
                     service.mutate(
                         rule_id,
@@ -1404,7 +1302,7 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
         with service.lock:
             document = service._document()
             record = {"router": _text(request.args.get("router")) or service._router_name(), "receivedAt": _now_text(), "receivedEpoch": _now(), "status": payload}
-            _save_hub_document(service.hub, service.status_path, record)
+            service.hub.save_json(service.status_path, record)
             runtime = service._runtime()
             rules = document["rules"]
             desired = {rule["id"]: rule for rule in rules}
@@ -1418,47 +1316,61 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
                 local = local_rules.get(rule_id)
                 if local is None or not _same_runtime(local, rule):
                     service.queue("upsert", {"rule": rule}, record["router"], document["revision"])
-            for rule_id in set(local_rules) - set(desired):
-                service.queue("delete", {"id": rule_id}, record["router"], document["revision"])
             for rule in rules:
                 current = runtime.get(rule["id"], {})
-                service._remember_endpoint(rule, current)
                 endpoint = _text(current.get("publicEndpoint"))
-                if _bool(rule.get("enabled")) and _text(current.get("state")) == "mapped" and endpoint:
-                    endpoint_updates.append((rule["id"], endpoint))
-                if _bool(rule.get("enabled")) and service._is_native_forward(rule):
+                if _bool(rule.get("enabled")) and _text(current.get("state")) == "mapped" and endpoint and not _runtime_wan_error(rule, current):
+                    endpoint_updates.append((rule["id"], endpoint, _wan_id(rule.get("wanId"))))
+        def reconcile_native():
+            if not service.reconcile_lock.acquire(blocking=False):
+                return
+            try:
+                service._remember_endpoints(rules, runtime)
+                native_rules = [rule for rule in rules if _bool(rule.get("enabled")) and service._is_native_forward(rule)]
+                native_snapshot = None
+                native_error = ""
+                if native_rules:
                     try:
-                        service.ensure_native_mapping(rule)
+                        native_snapshot = service.client.native_port_mapping(True)
                     except Exception as error:
-                        native = service._native_mapping_bindings()
-                        native[rule["id"]] = {**native.get(rule["id"], {}), "state": "error", "message": str(error)}
-                        service._save_native_mapping_bindings(native)
-                    # Clean up the obsolete firewall entry created by an earlier
-                    # build, but never touch a manually edited rule.
-                    try:
-                        service.remove_firewall(rule["id"])
-                    except Exception:
-                        pass
-                elif _bool(rule.get("enabled")) and _text(current.get("state")) == "mapped" and not _runtime_wan_error(rule, current):
-                    try:
-                        result = service.ensure_firewall(rule)
-                    except Exception as error:
-                        result = {"state": "error", "message": str(error)}
-                    # ensure/remove_firewall persist their own changes. Reload
-                    # after each call so an earlier snapshot cannot resurrect a
-                    # removed binding or discard a newly written receipt.
-                    firewall_bindings = service._firewall_bindings()
-                    firewall_bindings[rule["id"]] = {**firewall_bindings.get(rule["id"], {}), **result}
-                    service._save_firewall_bindings(firewall_bindings)
-        # Do not acquire the WireGuard lock while holding the STUN lock. The
-        # WireGuard API can reconcile STUN bindings in the opposite direction.
-        wireguard = getattr(hub, "WIREGUARD_SERVICE", None)
-        if wireguard is not None:
-            for rule_id, endpoint in endpoint_updates:
-                try:
-                    wireguard.update_stun_endpoint_for_rule(rule_id, endpoint)
-                except Exception as error:
-                    logger.warning("WireGuard STUN endpoint sync failed for rule %s: %s", rule_id, error)
+                        native_error = str(error)
+                for rule in rules:
+                    current = runtime.get(rule["id"], {})
+                    if _bool(rule.get("enabled")) and service._is_native_forward(rule):
+                        if native_snapshot is None:
+                            native = service._native_mapping_bindings()
+                            native[rule["id"]] = {**native.get(rule["id"], {}), "state": "error", "message": native_error}
+                            service._save_native_mapping_bindings(native)
+                            continue
+                        try:
+                            service.ensure_native_mapping(rule, current=native_snapshot)
+                        except Exception as error:
+                            native = service._native_mapping_bindings()
+                            native[rule["id"]] = {**native.get(rule["id"], {}), "state": "error", "message": str(error)}
+                            service._save_native_mapping_bindings(native)
+                        try:
+                            service.remove_firewall(rule["id"])
+                        except Exception:
+                            pass
+                    elif _bool(rule.get("enabled")) and _text(current.get("state")) == "mapped" and not _runtime_wan_error(rule, current):
+                        try:
+                            result = service.ensure_firewall(rule)
+                        except Exception as error:
+                            result = {"state": "error", "message": str(error)}
+                        firewall_bindings = service._firewall_bindings()
+                        firewall_bindings[rule["id"]] = {**firewall_bindings.get(rule["id"], {}), **result}
+                        service._save_firewall_bindings(firewall_bindings)
+                wireguard = getattr(hub, "WIREGUARD_SERVICE", None)
+                if wireguard is not None:
+                    for rule_id, endpoint, wan_id in endpoint_updates:
+                        try:
+                            wireguard.update_stun_endpoint_for_rule(rule_id, endpoint, wan_id)
+                        except Exception as error:
+                            logger.warning("WireGuard STUN endpoint sync failed for rule %s: %s", rule_id, error)
+            finally:
+                service.reconcile_lock.release()
+
+        threading.Thread(target=reconcile_native, name="stun-reconcile", daemon=True).start()
         return jsonify({"ok": True, "receivedAt": record["receivedAt"]})
 
     return bp

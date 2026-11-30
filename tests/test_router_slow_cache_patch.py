@@ -130,6 +130,7 @@ def test_router_rpc_device_rates_omit_unknown_fields():
 
 def test_router_compat_snapshot_marks_byte_contract_and_prefers_bps():
     state = {}
+    saves = []
 
     class Client:
         def devices(self, force=False):
@@ -149,12 +150,12 @@ def test_router_compat_snapshot_marks_byte_contract_and_prefers_bps():
     hub.norm_mac = lambda value: str(value or "").strip().lower()
     hub.parse_ruijie_devices = lambda payload: ([dict(row) for row in payload["list"]], len(payload["list"]))
     hub.load_device_archive = lambda: {}
-    hub.hydrate_device_with_archive = lambda device, archive: dict(device)
-    hub.archive_device_snapshot = lambda device: None
-    hub.attach_hub_local_ipv6_to_nas_devices = lambda rows: rows
+    hub.hydrate_device_with_archive = lambda device, archive, state=None: dict(device)
+    hub.archive_device_snapshots = lambda devices: None
+    hub.attach_hub_local_ipv6_to_nas_devices = lambda rows, state=None, archive=None: rows
     hub.build_watched_devices = lambda rows: rows
     hub.now_str = lambda: "2026-11-24 12:00:00"
-    hub.save_json = lambda path, value: state.__setitem__(path, value)
+    hub.save_json = lambda path, value: saves.append((path, value))
     hub.load_json = lambda path, default: dict(state.get(path, default))
     sync = RouterRpcCompatibilitySync(hub, Client())
 
@@ -165,6 +166,8 @@ def test_router_compat_snapshot_marks_byte_contract_and_prefers_bps():
     assert row["realtimeUpload"] == 335
     assert row["realtimeRateUnit"] == "bytes/s"
     assert document["realtimeRateContractVersion"] == 2
+    assert saves == []
+    assert state == {}
 
 
 def test_force_refresh_is_synchronous_and_router_scope_change_clears_old_values():

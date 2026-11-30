@@ -461,6 +461,7 @@ class UsageAggregateStore:
         self.data_dir = Path(data_dir).resolve()
         self.db_path = (db_path or (self.data_dir / "usage.db")).resolve()
         self._lock = threading.RLock()
+        self._last_prune_at = 0.0
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
@@ -801,9 +802,6 @@ class UsageAggregateStore:
                     "SELECT * FROM child_guard_device WHERE router=?", (key,)).fetchall()}
                 old_rows = dict(rows)
                 if action == "get_users":
-                    if not devices and rows:
-                        conn.rollback()
-                        return False
                     rows = {}
                 if action == "remove_device":
                     for removed_uid in uid if isinstance(uid, list) else [uid]:
@@ -1251,6 +1249,10 @@ class UsageAggregateStore:
         traffic tables are the primary record, so they keep at least as long as
         either legacy window unless told otherwise.
         """
+        now = time.monotonic()
+        if now - self._last_prune_at < 300:
+            return {"hourly": 0, "dailyApp": 0, "sessions": 0,
+                    "deviceMinutes": 0, "appMinutes": 0, "traffic": 0}
         reference = _date.fromisoformat(_iso_date(today)) if today else _date.today()
         # `keep_days - 1` because the window is inclusive of today.
         hourly_cutoff = (
@@ -1264,6 +1266,9 @@ class UsageAggregateStore:
         minute_cutoff = (reference - timedelta(days=max(0, minute_keep - 1))).isoformat()
         removed: Dict[str, int] = {}
         with self._lock:
+            if now - self._last_prune_at < 300:
+                return {"hourly": 0, "dailyApp": 0, "sessions": 0,
+                        "deviceMinutes": 0, "appMinutes": 0, "traffic": 0}
             conn = self.connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1288,6 +1293,7 @@ class UsageAggregateStore:
                 raise
             finally:
                 conn.close()
+        self._last_prune_at = now
         return removed
 
     # -- reads -------------------------------------------------------------
@@ -2702,14 +2708,12 @@ def compose_device_report(
     keep = default_keep_days()
     report: Optional[Dict[str, Any]] = None
     empty_candidate: Optional[Dict[str, Any]] = None
-    store_failed = store is None
 
     if store is not None:
         try:
             candidate = store.report(macs, date, router)
         except Exception:
             candidate = None
-            store_failed = True
         if candidate and (candidate.get("hourly") or candidate.get("apps") or candidate.get("hasData")):
             basis = str(candidate.get("basis") or "legacy")
             report = {**candidate, "source": f"hub+{basis}", "keepDays": keep}
@@ -2752,8 +2756,6 @@ def compose_device_report(
             report.setdefault("traffic", _empty_traffic_block())
 
     if report is None:
-        if store_failed and live_report is None:
-            raise RuntimeError("儿童上网统计库暂不可用")
         report = empty_candidate or {**_empty_report(_iso_date(date), macs, basis="none"),
                   "source": "empty", "keepDays": keep,
                   "coverage": {"status": "unavailable", "hasRecords": False}}

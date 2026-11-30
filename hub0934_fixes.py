@@ -8,7 +8,7 @@ read endpoint to APP_TOKEN only.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from flask import jsonify, request
 
 
@@ -61,7 +61,12 @@ def _device_map(hub: Any, rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any
     }
 
 
-def canonical_watched_devices(hub: Any, online_devices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def canonical_watched_devices(
+    hub: Any,
+    online_devices: List[Dict[str, Any]],
+    archive: Optional[Dict[str, Dict[str, Any]]] = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
     """Build watched cards from one canonical record per MAC.
 
     Authority order is previous watched < durable archive < current online snapshot.
@@ -69,10 +74,11 @@ def canonical_watched_devices(hub: Any, online_devices: List[Dict[str, Any]]) ->
     traffic, IPv6, signal, last-seen, or offline timestamps.
     """
     configured = hub.cfg_get("watched_devices", []) or []
-    state = hub.load_json(hub.DEVICES_FILE, {})
-    previous = state.get("watched", []) if isinstance(state, dict) else []
+    devices_state = hub.load_json(hub.DEVICES_FILE, {})
+    previous = devices_state.get("watched", []) if isinstance(devices_state, dict) else []
     previous_by_mac = _device_map(hub, previous if isinstance(previous, list) else [])
-    archive = hub.load_device_archive()
+    archive = archive if archive is not None else hub.load_device_archive()
+    state_doc = state if isinstance(state, dict) else hub.load_json(hub.STATE_FILE, {})
     online_by_mac = _device_map(hub, online_devices)
     result: List[Dict[str, Any]] = []
 
@@ -86,29 +92,23 @@ def canonical_watched_devices(hub: Any, online_devices: List[Dict[str, Any]]) ->
         online = online_by_mac.get(mac)
         if online is not None:
             row = _overlay_non_empty(hub, row, online)
-            state = _clean(hub, online.get("onlineState")) or ("online" if online.get("online") is True else "offline" if online.get("online") is False else "unknown")
-            row["onlineState"] = state
-            row["online"] = True if state == "online" else False if state == "offline" else None
-            if state == "online":
-                row["offlineAt"] = None
-                row["lastSeenAt"] = _clean(hub, online.get("lastSeenAt")) or hub.now_str()
-                if not _clean(hub, row.get("onlineSince")):
-                    row["onlineSince"] = hub.now_str()
+            row["online"] = True
+            row["offlineAt"] = None
+            row["lastSeenAt"] = _clean(hub, online.get("lastSeenAt")) or hub.now_str()
+            if not _clean(hub, row.get("onlineSince")):
+                row["onlineSince"] = hub.now_str()
         else:
-            state = _clean(hub, row.get("onlineState")) or ("online" if row.get("online") is True else "offline" if row.get("online") is False else "unknown")
-            row["onlineState"] = state
-            row["online"] = True if state == "online" else False if state == "offline" else None
+            row["online"] = False
             last_ip = _clean(hub, row.get("lastIp") or row.get("ip"))
             row["lastIp"] = last_ip
             row["ip"] = None
-            if state != "unknown":
-                row["offlineAt"] = _clean(hub, row.get("offlineAt") or row.get("archivedAt"))
-                row["lastSeenAt"] = _clean(hub, row.get("lastSeenAt")) or row["offlineAt"]
+            row["offlineAt"] = _clean(hub, row.get("offlineAt") or row.get("archivedAt"))
+            row["lastSeenAt"] = _clean(hub, row.get("lastSeenAt")) or row["offlineAt"]
         row["mac"] = mac
         alias = _clean(hub, config.get("name"))
         if alias:
             row["name"] = alias
-        result.append(hub.hydrate_device_with_archive(row, archive))
+        result.append(hub.hydrate_device_with_archive(row, archive, state=state_doc))
     return result
 
 
@@ -238,50 +238,40 @@ def install_hub0934_fixes(hub: Any) -> None:
         return
 
     original_build_sync_snapshot = hub.build_sync_snapshot
-    original_build_watched_devices = hub.build_watched_devices
 
     def build_sync_snapshot() -> Dict[str, Any]:
         root = original_build_sync_snapshot()
         devices = root.get("devices") if isinstance(root.get("devices"), dict) else {}
         online = devices.get("online") if isinstance(devices.get("online"), list) else []
         archive = hub.load_device_archive()
-        watched = canonical_watched_devices(hub, online)
-        offline = hub.archived_offline_devices(online, archive)
+        watched = canonical_watched_devices(hub, online, archive=archive, state=root.get("status"))
+        offline = hub.archived_offline_devices(online, archive, state=root.get("status"))
         devices.update({"online": online, "offline": offline, "watched": watched})
         root["devices"] = devices
         return root
 
     hub.build_sync_snapshot = build_sync_snapshot
-    # Durable ingestion uses the state-machine implementation (including
-    # transition events); read-only API/sync projections must not emit events.
-    hub.build_watched_devices = original_build_watched_devices
+    hub.build_watched_devices = lambda online: canonical_watched_devices(hub, online)
 
     def api_devices() -> Any:
         if not hub.check_read_token():
             return jsonify({"ok": False, "error": "unauthorized"}), 401
         state = hub.load_json(hub.DEVICES_FILE, {"online": [], "watched": [], "updatedAt": None})
+        state_doc = hub.load_json(hub.STATE_FILE, {})
         archive = hub.load_device_archive()
-        current_rows = state.get("all") if isinstance(state.get("all"), list) else state.get("online", [])
-        if isinstance(state.get("all"), list):
-            current_rows = [
-                row for row in current_rows
-                if isinstance(row, dict) and (row.get("online") is True or row.get("onlineState") == "unknown")
-            ]
-        online = [hub.hydrate_device_with_archive(row, archive) for row in (current_rows or [])]
+        online = [hub.hydrate_device_with_archive(row, archive, state=state_doc) for row in (state.get("online", []) or [])]
         view = request.args.get("view", "watched")
         if view == "online":
             items = online
         elif view == "offline":
-            items = hub.archived_offline_devices(online, archive)
+            items = hub.archived_offline_devices(online, archive, state=state_doc)
         else:
-            items = canonical_watched_devices(hub, online)
+            items = canonical_watched_devices(hub, online, archive=archive, state=state_doc)
         return jsonify({
             "ok": True,
             "updatedAt": state.get("updatedAt"),
             "devices": items,
             "onlineDeviceCount": state.get("onlineDeviceCount", len(online)),
-            "unknownDeviceCount": state.get("unknownDeviceCount", 0),
-            "collection": state.get("collection", {"coverage": "unknown"}),
             "ipv6Hydrated": True,
             "ipv6NeighborCount": sum(1 for value in archive.values() if hub.normalize_ipv6_list(value.get("ipv6List") or [])),
         })

@@ -438,8 +438,10 @@ def test_full_device_snapshot_publishes_raw_rate_without_hub_smoothing():
         norm_mac=lambda value: str(value or "").strip().lower().replace("-", ":"),
         parse_ruijie_devices=lambda payload: (payload["list"], payload.get("total", len(payload["list"]))),
         load_device_archive=lambda: {},
+        STATE_FILE="state.json",
+        load_json=lambda path, default: dict(default),
         now_str=lambda: "2026-11-24 12:00:00",
-        hydrate_device_with_archive=lambda device, archive: dict(device),
+        hydrate_device_with_archive=lambda device, archive, state=None: dict(device),
         attach_hub_local_ipv6_to_nas_devices=lambda rows: rows,
         human_duration=lambda seconds: f"{seconds}s",
     )
@@ -466,8 +468,10 @@ def test_full_device_snapshot_omits_unknown_rates_instead_of_zero():
         norm_mac=lambda value: str(value or "").strip().lower().replace("-", ":"),
         parse_ruijie_devices=lambda payload: (payload["list"], payload.get("total", len(payload["list"]))),
         load_device_archive=lambda: {},
+        STATE_FILE="state.json",
+        load_json=lambda path, default: dict(default),
         now_str=lambda: "2026-11-24 12:00:00",
-        hydrate_device_with_archive=lambda device, archive: dict(device),
+        hydrate_device_with_archive=lambda device, archive, state=None: dict(device),
         attach_hub_local_ipv6_to_nas_devices=lambda rows: rows,
         human_duration=lambda seconds: f"{seconds}s",
     )

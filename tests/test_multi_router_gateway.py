@@ -528,6 +528,34 @@ def test_root_api_forwards_a_device_credential_to_its_own_worker_only(tmp_path):
         assert token not in map_block
 
 
+def test_single_router_root_api_accepts_management_and_hook_credentials(tmp_path):
+    path, data = _config(tmp_path)
+    data["routers"] = data["routers"][:1]
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    config = gateway.load_gateway_config(path, SECRETS)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_registry_handler(config))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def outcome(headers: dict) -> tuple[int, str]:
+        request = Request(f"{base}/_routeauth", headers=headers)
+        try:
+            with urlopen(request, timeout=2) as probe:
+                return probe.status, probe.headers.get("X-LabProbe-Route") or ""
+        except HTTPError as error:
+            return error.code, ""
+
+    try:
+        assert outcome({"Authorization": f"Bearer {SECRETS['HOME_APP']}"}) == (200, "home")
+        assert outcome({"X-LabProbe-Token": SECRETS["HOME_HOOK"]}) == (200, "home")
+        assert outcome({"Authorization": f"Bearer {SECRETS['OFFICE_APP']}"}) == (401, "")
+        assert outcome({}) == (401, "")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_route_auth_names_the_hook_owner_and_never_an_owner_key(tmp_path):
     config = gateway.load_gateway_config(_config(tmp_path)[0], SECRETS)
     server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.make_registry_handler(config))

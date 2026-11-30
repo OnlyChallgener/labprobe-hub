@@ -41,6 +41,17 @@ def _request_lock_is_acquired(path: str, method: str = "GET") -> bool:
         ("/api/router/wireguard/server", "PUT"),
         ("/api/tcp-session-test/start", "POST"),
         ("/api/router/tcp-session-test/status", "POST"),
+        ("/api/router/agent/status", "POST"),
+        ("/api/router/agent/commands", "GET"),
+        ("/api/router/portmaps/status", "POST"),
+        ("/api/router/portmaps/commands", "GET"),
+        ("/api/router/ddns", "GET"),
+        ("/api/router/firewall/rules", "POST"),
+        ("/api/router/port-mapping", "GET"),
+        ("/api/router/config", "GET"),
+        ("/api/portmaps", "GET"),
+        ("/api/ddns", "GET"),
+        ("/hook/ruijie/devices", "POST"),
     ],
 )
 def test_long_lived_and_router_io_paths_do_not_acquire_request_wide_data_lock(path, method):
@@ -54,11 +65,55 @@ def test_long_lived_and_router_io_paths_do_not_acquire_request_wide_data_lock(pa
         ("/api/status/refresh", "POST"),
         ("/api/events", "POST"),
         ("/api/stun-proxy", "POST"),
+        ("/api/router/config", "PUT"),
     ],
 )
 def test_ordinary_state_writes_remain_serialized_by_data_lock(path, method):
     """Non-streaming state writes retain request-wide serialization."""
     assert _request_lock_is_acquired(path, method) is True
+
+
+def test_document_helpers_use_store_lock_without_reacquiring_data_lock(tmp_path, monkeypatch):
+    class Store:
+        def __init__(self):
+            self.documents = {}
+
+        def save(self, path, value):
+            self.documents[path] = value
+            return 1
+
+        def load(self, path, default):
+            return self.documents.get(path, default)
+
+    monkeypatch.setattr(hub, "STORE", Store())
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    result = {}
+
+    def hold_lock():
+        with hub.DATA_LOCK:
+            entered.set()
+            release.wait(timeout=2)
+
+    def access_store():
+        path = tmp_path / "lock-isolation.json"
+        hub.save_json(path, {"ok": True})
+        result["value"] = hub.load_json(path, None)
+        finished.set()
+
+    owner = threading.Thread(target=hold_lock, daemon=True)
+    owner.start()
+    assert entered.wait(timeout=1)
+    worker = threading.Thread(target=access_store, daemon=True)
+    worker.start()
+    try:
+        assert finished.wait(timeout=1)
+        assert result["value"] == {"ok": True}
+    finally:
+        release.set()
+        owner.join(timeout=1)
+        worker.join(timeout=1)
 
 
 def test_busy_request_data_lock_returns_bounded_503(monkeypatch):

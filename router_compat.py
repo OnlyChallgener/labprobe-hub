@@ -318,19 +318,21 @@ class RouterRpcCompatibilitySync:
                 rate["realtimeRateUnit"] = "bytes/s"
             realtime_by_mac[mac] = rate
 
+        state_doc = self.hub.load_json(self.hub.STATE_FILE, {})
+        if not isinstance(state_doc, dict):
+            state_doc = {}
         archive = self.hub.load_device_archive()
         normalized: List[Dict[str, Any]] = []
         for device in online:
             mac = self.hub.norm_mac(device.get("mac"))
-            device = self.hub.hydrate_device_with_archive(device, archive)
+            device = self.hub.hydrate_device_with_archive(device, archive, state=state_doc)
             for key in ("uploadBps", "downloadBps", "realtimeUpload", "realtimeDownload", "realtimeRateUnit", "connectionCount"):
                 device.pop(key, None)
             device.update(realtime_by_mac.get(mac, {}))
             device["online"] = True
             device["lastSeenAt"] = self.hub.now_str()
-            self.hub.archive_device_snapshot(device)
             normalized.append(device)
-        normalized = self.hub.attach_hub_local_ipv6_to_nas_devices(normalized)
+        normalized = self.hub.attach_hub_local_ipv6_to_nas_devices(normalized, state=state_doc, archive=archive)
         watched = self.hub.build_watched_devices(normalized)
         updated_at = self.hub.now_str()
         document = {
@@ -342,13 +344,6 @@ class RouterRpcCompatibilitySync:
             "realtimeRateUnit": "bytes/s",
             "realtimeRateContractVersion": 2,
         }
-        with self.hub.DATA_LOCK:
-            self.hub.save_json(self.hub.DEVICES_FILE, document)
-            state = self.hub.load_json(self.hub.STATE_FILE, {})
-            state["devices"] = watched
-            state["devicesUpdatedAt"] = updated_at
-            state["updatedAt"] = updated_at
-            self.hub.save_json(self.hub.STATE_FILE, state)
         self._device_total = total
         return document
 

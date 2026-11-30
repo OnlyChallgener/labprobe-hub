@@ -30,6 +30,94 @@ import router_ws_patch
 HOOK_FALLBACK_GRACE_SECONDS = 35
 
 
+class DeviceSnapshotIngestQueue:
+    """Keep only the newest snapshot while one durable ingest runs."""
+
+    def __init__(self, ingest, logger, on_success=None, on_error=None):
+        self._ingest = ingest
+        self._logger = logger
+        self._on_success = on_success
+        self._on_error = on_error
+        self._condition = threading.Condition()
+        self._pending = None
+        self._generation = 0
+        self._processed_generation = 0
+        self._last_submitted_at = 0.0
+        self._last_processed_at = 0.0
+        self._last_error = ""
+        self._running = False
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run,
+            name="device-snapshot-ingest",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def submit(self, source: str, payload: Any) -> int:
+        with self._condition:
+            if self._closed:
+                raise RuntimeError("device snapshot ingest queue is closed")
+            self._pending = (source, payload)
+            self._generation += 1
+            self._last_submitted_at = time.time()
+            self._condition.notify()
+            return self._generation
+
+    def status(self) -> Dict[str, Any]:
+        with self._condition:
+            return {
+                "pending": self._pending is not None,
+                "running": self._running,
+                "generation": self._generation,
+                "processedGeneration": self._processed_generation,
+                "lastSubmittedAt": self._last_submitted_at,
+                "lastProcessedAt": self._last_processed_at,
+                "lastError": self._last_error,
+                "workerAlive": self._thread.is_alive(),
+            }
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while self._pending is None and not self._closed:
+                    self._condition.wait()
+                if self._closed and self._pending is None:
+                    return
+                source, payload = self._pending
+                generation = self._generation
+                self._pending = None
+                self._running = True
+            try:
+                result = self._ingest(payload)
+            except Exception as exc:
+                with self._condition:
+                    self._last_error = str(exc)
+                if self._on_error is not None:
+                    try:
+                        self._on_error(source, generation, exc)
+                    except Exception as callback_error:
+                        self._logger.warning("device snapshot error callback failed: %s", callback_error)
+            else:
+                with self._condition:
+                    self._processed_generation = generation
+                    self._last_processed_at = time.time()
+                    self._last_error = ""
+                if self._on_success is not None:
+                    try:
+                        self._on_success(source, generation, result)
+                    except Exception as callback_error:
+                        self._logger.warning("device snapshot success callback failed: %s", callback_error)
+            finally:
+                with self._condition:
+                    self._running = False
+
+
 def _run_router_connection_without_app_keepalive(
     self: Any,
     ws_url: str,
@@ -142,8 +230,13 @@ def install_hub0935_device_sync_fix(hub: Any) -> None:
     source_state: Dict[str, Any] = {
         "lastHookEpoch": 0,
         "lastHookAt": "",
+        "lastHookPersistedEpoch": 0,
+        "lastHookPersistedAt": "",
         "lastFallbackEpoch": 0,
         "lastFallbackAt": "",
+        "lastFallbackPersistedEpoch": 0,
+        "lastFallbackPersistedAt": "",
+        "lastSnapshotError": "",
     }
 
     def mark_source(kind: str) -> None:
@@ -156,6 +249,34 @@ def install_hub0935_device_sync_fix(hub: Any) -> None:
                 source_state["lastFallbackEpoch"] = now
                 source_state["lastFallbackAt"] = hub.now_str()
 
+    def mark_persisted(kind: str) -> None:
+        now = int(time.time())
+        with state_lock:
+            if kind == "hook":
+                source_state["lastHookPersistedEpoch"] = now
+                source_state["lastHookPersistedAt"] = hub.now_str()
+            else:
+                source_state["lastFallbackPersistedEpoch"] = now
+                source_state["lastFallbackPersistedAt"] = hub.now_str()
+            source_state["lastSnapshotError"] = ""
+
+    def mark_error(_kind: str, _generation: int, error: Exception) -> None:
+        with state_lock:
+            source_state["lastSnapshotError"] = str(error)
+        hub.LOGGER.warning("device snapshot ingest failed: %s", error)
+
+    def mark_success(kind: str, _generation: int, result: Dict[str, Any]) -> None:
+        if result.get("accepted"):
+            mark_persisted(kind)
+
+    ingest_queue = DeviceSnapshotIngestQueue(
+        history.ingest,
+        hub.LOGGER,
+        on_success=mark_success,
+        on_error=mark_error,
+    )
+    hub.DEVICE_SNAPSHOT_INGEST_QUEUE = ingest_queue
+
     def relay_device_hook() -> Any:
         if not hub.check_hook_token():
             return jsonify({"ok": False, "error": "bad hook token"}), 401
@@ -167,12 +288,15 @@ def install_hub0935_device_sync_fix(hub: Any) -> None:
             except (TypeError, ValueError):
                 return jsonify({"ok": False, "error": "invalid device payload"}), 400
         try:
-            result = history.ingest(payload)
-            if result.get("accepted"):
-                mark_source("hook")
+            generation = ingest_queue.submit("hook", payload)
+            mark_source("hook")
             return jsonify({
                 "ok": True,
-                **result,
+                "accepted": True,
+                "received": True,
+                "persisted": False,
+                "queued": True,
+                "generation": generation,
                 "authority": "labrelay_hook",
                 "time": hub.now_str(),
             })
@@ -188,8 +312,9 @@ def install_hub0935_device_sync_fix(hub: Any) -> None:
             return jsonify({"ok": False, "error": "empty snapshot"}), 400
         now = int(time.time())
         with state_lock:
-            hook_age = now - int(source_state.get("lastHookEpoch") or 0)
-            hook_recent = bool(source_state.get("lastHookEpoch")) and hook_age <= HOOK_FALLBACK_GRACE_SECONDS
+            persisted_epoch = int(source_state.get("lastHookPersistedEpoch") or 0)
+            hook_age = now - persisted_epoch if persisted_epoch else 0
+            hook_recent = bool(persisted_epoch) and hook_age <= HOOK_FALLBACK_GRACE_SECONDS
         if hook_recent:
             return jsonify({
                 "ok": True,
@@ -200,12 +325,15 @@ def install_hub0935_device_sync_fix(hub: Any) -> None:
                 "time": hub.now_str(),
             })
         try:
-            result = history.ingest(payload)
-            if result.get("accepted"):
-                mark_source("fallback")
+            generation = ingest_queue.submit("fallback", payload)
+            mark_source("fallback")
             return jsonify({
                 "ok": True,
-                **result,
+                "accepted": True,
+                "received": True,
+                "persisted": False,
+                "queued": True,
+                "generation": generation,
                 "authority": "labrelay_snapshot_fallback",
                 "time": hub.now_str(),
             })
@@ -221,17 +349,21 @@ def install_hub0935_device_sync_fix(hub: Any) -> None:
         with state_lock:
             source = dict(source_state)
         hook_epoch = int(source.get("lastHookEpoch") or 0)
+        hook_persisted_epoch = int(source.get("lastHookPersistedEpoch") or 0)
         hook_age = max(0, now - hook_epoch) if hook_epoch else 0
+        hook_persisted_age = max(0, now - hook_persisted_epoch) if hook_persisted_epoch else 0
         return jsonify({
             "ok": True,
             **(health if isinstance(health, dict) else {}),
             **source,
             "authority": "labrelay_hook",
-            "hookHealthy": bool(hook_epoch and hook_age <= HOOK_FALLBACK_GRACE_SECONDS),
+            "hookHealthy": bool(hook_persisted_epoch and hook_persisted_age <= HOOK_FALLBACK_GRACE_SECONDS),
             "hookAgeSeconds": hook_age,
+            "hookPersistedAgeSeconds": hook_persisted_age,
             "fallbackAfterSeconds": HOOK_FALLBACK_GRACE_SECONDS,
             "liveRouterPollPersistence": False,
             "routerWebSocketIndependent": True,
+            "ingestQueue": ingest_queue.status(),
         })
 
     hub.app.view_functions["hook_ruijie_devices"] = relay_device_hook

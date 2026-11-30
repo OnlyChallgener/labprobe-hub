@@ -39,21 +39,6 @@ class RelayMultiWanUnsupported(RuntimeError):
         super().__init__(self.code)
 
 
-def _load_hub_document(hub: Any, path: Path, default: Any) -> Any:
-    # High-frequency Relay polling must not wait for the legacy request-wide
-    # DATA_LOCK. SQLiteStore serializes document access with its own RLock.
-    store = getattr(hub, "STORE", None)
-    return store.load(path, default) if store is not None else hub.load_json(path, default)
-
-
-def _save_hub_document(hub: Any, path: Path, value: Any) -> None:
-    store = getattr(hub, "STORE", None)
-    if store is not None:
-        store.save(path, value)
-    else:
-        hub.save_json(path, value)
-
-
 def _now() -> int:
     return int(time.time())
 
@@ -122,7 +107,7 @@ class TcpSessionService:
     def _document(self) -> Dict[str, Any]:
         if isinstance(self.live_state, dict) and isinstance(self.live_state.get("tasks"), dict):
             return copy.deepcopy(self.live_state)
-        raw = _load_hub_document(self.hub, self.state_path, {})
+        raw = self.hub.load_json(self.state_path, {})
         if isinstance(raw, dict) and isinstance(raw.get("tasks"), dict):
             return copy.deepcopy(raw)
         # A pre-contract state file contains one task directly.  Keep accepting
@@ -141,7 +126,7 @@ class TcpSessionService:
         tasks = value.get("tasks", {})
         # Preserve the legacy on-disk shape while only one logical task exists.
         persisted = next(iter(tasks.values())) if len(tasks) == 1 else value
-        _save_hub_document(self.hub, self.state_path, persisted)
+        self.hub.save_json(self.state_path, persisted)
 
     def _save_state(self, task: Dict[str, Any], persist: bool = True) -> Dict[str, Any]:
         value = copy.deepcopy(task)
@@ -190,7 +175,7 @@ class TcpSessionService:
     def _archive(self, task: Dict[str, Any]) -> None:
         if task.get("state") not in TERMINAL_STATES or not task.get("id"):
             return
-        saved = _load_hub_document(self.hub, self.history_path, {"tasks": []})
+        saved = self.hub.load_json(self.history_path, {"tasks": []})
         saved = saved if isinstance(saved, dict) else {"tasks": []}
         if task["id"] in saved.get("deletedTaskIds", []):
             return
@@ -201,28 +186,28 @@ class TcpSessionService:
         rows.insert(0, row)
         rows.sort(key=lambda r: _integer(r.get("createdEpoch")), reverse=True)
         saved["tasks"] = rows[:5]
-        _save_hub_document(self.hub, self.history_path, saved)
+        self.hub.save_json(self.history_path, saved)
 
     def remove_history(self, task_id: str) -> List[Dict[str, Any]]:
         if not task_id:
             raise ValueError("缺少测试记录 ID")
         with self.lock:
-            raw = _load_hub_document(self.hub, self.history_path, {"tasks": []})
+            raw = self.hub.load_json(self.history_path, {"tasks": []})
             saved = raw if isinstance(raw, dict) else {"tasks": []}
             saved["tasks"] = [r for r in saved.get("tasks", []) if isinstance(r, dict) and r.get("id") != task_id][:5]
             deleted = saved.get("deletedTaskIds", [])
             saved["deletedTaskIds"] = ([task_id] + [v for v in deleted if v != task_id])[:128]
-            _save_hub_document(self.hub, self.history_path, saved)
+            self.hub.save_json(self.history_path, saved)
             return self.history()
 
     def history(self) -> List[Dict[str, Any]]:
         with self.lock:
-            raw = _load_hub_document(self.hub, self.history_path, {"tasks": []})
+            raw = self.hub.load_json(self.history_path, {"tasks": []})
             rows = raw.get("tasks", []) if isinstance(raw, dict) else []
             return [copy.deepcopy(r) for r in rows if isinstance(r, dict)][:5]
 
     def _commands(self) -> List[Dict[str, Any]]:
-        raw = _load_hub_document(self.hub, self.commands_path, {"commands": []})
+        raw = self.hub.load_json(self.commands_path, {"commands": []})
         rows = raw.get("commands", []) if isinstance(raw, dict) else []
         return [dict(row) for row in rows if isinstance(row, dict)]
 
@@ -239,7 +224,7 @@ class TcpSessionService:
             compact.append(row)
         terminal = [row for row in compact if row.get("status") in {"done", "failed"}][-30:]
         active = [row for row in compact if row.get("status") not in {"done", "failed"}][-10:]
-        _save_hub_document(self.hub, self.commands_path, {"commands": active + terminal})
+        self.hub.save_json(self.commands_path, {"commands": active + terminal})
 
     def _queue(
         self,

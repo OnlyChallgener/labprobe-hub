@@ -9,6 +9,7 @@ read during the first migration and are copied to a timestamped backup first.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -21,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 SCHEMA_VERSION = 1
+LOGGER = logging.getLogger(__name__)
 
 
 def _env_int(name: str, default: int, minimum: int) -> int:
@@ -86,6 +88,7 @@ class SQLiteStore:
         self.backups_dir = backups_dir.resolve()
         self.db_path = (db_path or (self.data_dir / "labprobe.db")).resolve()
         self._lock = threading.RLock()
+        self._checkpoint_lock = threading.Lock()
         self.migration_result: Dict[str, Any] = {}
         self._last_revision_prune_at = 0.0
         self._last_checkpoint_at = 0.0
@@ -224,7 +227,7 @@ class SQLiteStore:
 
     def integrity_check(self) -> None:
         with self.connect() as conn:
-            result = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+            result = str(conn.execute("PRAGMA quick_check").fetchone()[0])
             if result.lower() != "ok":
                 raise RuntimeError(f"SQLite integrity check failed: {result}")
 
@@ -237,7 +240,7 @@ class SQLiteStore:
 
     def load(self, path: Path, default: Any) -> Any:
         key = self.document_key(path)
-        with self._lock, self.connect() as conn:
+        with self.connect() as conn:
             row = conn.execute("SELECT value_json FROM documents WHERE key=?", (key,)).fetchone()
         if row is None:
             return default
@@ -332,37 +335,49 @@ class SQLiteStore:
 
     def save(self, path: Path, value: Any) -> int:
         key = self.document_key(path)
-        with self._lock, self.connect() as conn:
+        encoded = _json_text(value)
+        with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute("SELECT value_json FROM documents WHERE key=?", (key,)).fetchone()
                 old = json.loads(row["value_json"]) if row else None
-                encoded = _json_text(value)
                 if row is not None and row["value_json"] == encoded:
                     conn.execute("COMMIT")
-                    return self.current_revision(conn)
-                conn.execute(
-                    "INSERT INTO documents(key,value_json,updated_at) VALUES(?,?,?) "
-                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
-                    (key, encoded, _now()),
-                )
-                for entity, operation, entity_key, payload in self._changes_for_document(key, old, value):
+                    revision = self.current_revision(conn)
+                else:
                     conn.execute(
-                        "INSERT INTO revisions(entity,operation,entity_key,payload_json,created_at) VALUES(?,?,?,?,?)",
-                        (entity, operation, entity_key, None if payload is None else _json_text(payload), _now()),
+                        "INSERT INTO documents(key,value_json,updated_at) VALUES(?,?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                        (key, encoded, _now()),
                     )
-                self._prune_revisions(conn)
-                conn.execute("COMMIT")
-                now = time.monotonic()
-                if now - self._last_checkpoint_at >= WAL_CHECKPOINT_INTERVAL_SEC:
-                    try:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    finally:
-                        self._last_checkpoint_at = now
-                return self.current_revision(conn)
+                    for entity, operation, entity_key, payload in self._changes_for_document(key, old, value):
+                        conn.execute(
+                            "INSERT INTO revisions(entity,operation,entity_key,payload_json,created_at) VALUES(?,?,?,?,?)",
+                            (entity, operation, entity_key, None if payload is None else _json_text(payload), _now()),
+                        )
+                    self._prune_revisions(conn)
+                    conn.execute("COMMIT")
+                    revision = self.current_revision(conn)
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self._checkpoint_if_due()
+        return revision
+
+    def _checkpoint_if_due(self) -> None:
+        now = time.monotonic()
+        if now - self._last_checkpoint_at < WAL_CHECKPOINT_INTERVAL_SEC:
+            return
+        with self._checkpoint_lock:
+            if now - self._last_checkpoint_at < WAL_CHECKPOINT_INTERVAL_SEC:
+                return
+            try:
+                with self.connect() as conn:
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error as exc:
+                LOGGER.warning("SQLite WAL checkpoint failed: %s", exc)
+            finally:
+                self._last_checkpoint_at = now
 
     @staticmethod
     def _row_key(item: Dict[str, Any], fallback: str) -> str:

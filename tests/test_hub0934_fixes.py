@@ -15,6 +15,7 @@ class FakeTime:
 
 class FakeHub(SimpleNamespace):
     DEVICES_FILE = "devices.json"
+    STATE_FILE = "state.json"
     PORTMAP_ROUTER_STATUS_FILE = "portmap_status.json"
     PORTMAP_COMMANDS_FILE = "portmap_commands.json"
     time = FakeTime()
@@ -31,7 +32,7 @@ class FakeHub(SimpleNamespace):
     def now_str(self):
         return "2026-08-02 18:00:00"
 
-    def hydrate_device_with_archive(self, row, archive):
+    def hydrate_device_with_archive(self, row, archive, state=None):
         return dict(row)
 
     def to_int(self, value, default=0):

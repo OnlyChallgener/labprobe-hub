@@ -2295,7 +2295,7 @@ async fn bounded_local_text(program: &str, args: &[&str]) -> Option<String> {
         .args(args)
         .kill_on_drop(true)
         .output();
-    let output = tokio::time::timeout(Duration::from_millis(750), output).await.ok()??;
+    let output = tokio::time::timeout(Duration::from_millis(750), output).await.ok()?.ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string())
 }
 
@@ -2309,7 +2309,7 @@ fn wireless_interfaces() -> Vec<String> {
 
 fn evidence_mac(value: &str) -> Option<String> {
     let mac = normalize_mac(value);
-    (mac.len() == 17 && mac.as_bytes().step_by(3).all(|b| *b == b':')).then_some(mac)
+    (mac.len() == 17 && mac.as_bytes().iter().skip(2).step_by(3).all(|b| *b == b':')).then_some(mac)
 }
 
 /// Capability-driven, read-only evidence. Commands share the existing inventory
@@ -2325,7 +2325,7 @@ async fn collect_terminal_evidence() -> Value {
             for line in text.lines() {
                 let line = line.trim();
                 if let Some(mac) = line.strip_prefix("Station ").and_then(|s| s.split_whitespace().next()) {
-                    current_mac = evidence_mac(mac).map(str::to_string).unwrap_or_default();
+                    current_mac = evidence_mac(mac).unwrap_or_default();
                     rows.push(json!({"mac":current_mac,"dev":interface,"associated":true}));
                 } else if !current_mac.is_empty() {
                     if let Some(signal) = line.strip_prefix("signal: ") {
@@ -2505,7 +2505,7 @@ fn queue_device_events(state: &mut AgentState, user_list: &Value) {
     let fdb = evidence.get("fdb").and_then(Value::as_array).cloned().unwrap_or_default();
     let neighbors = evidence.get("neighbors").and_then(Value::as_array).cloned().unwrap_or_default();
     let events = evidence.get("events").and_then(Value::as_array).cloned().unwrap_or_default();
-    let has_evidence = |rows: &[Value], mac: &str| rows.iter().any(|row| device_mac(row.as_object().cloned().unwrap_or_default()).as_deref() == Some(mac));
+    let has_evidence = |rows: &[Value], mac: &str| rows.iter().any(|row| row.as_object().and_then(device_mac).as_deref() == Some(mac));
     let sources = collection.get("sources").unwrap_or(&Value::Null);
     let supplemental_available = !wireless.is_empty() || !fdb.is_empty() || !neighbors.is_empty()
         || ["wireless", "fdb", "neighbors"].iter().any(|name| {
@@ -2525,7 +2525,7 @@ fn queue_device_events(state: &mut AgentState, user_list: &Value) {
                 "2" => "ONLINE_UNCONFIRM".into(),
                 "3" | "4" => "OFFLINE".into(),
                 "0" => "UNKNOWN".into(),
-                _ => value.trim().to_ascii_uppercase().replace('-', "_").replace(' ', "_'),
+                _ => value.trim().to_ascii_uppercase().replace('-', "_").replace(' ', "_"),
             },
             Some(Value::Bool(value)) => if *value { "ONLINE".into() } else { "OFFLINE".into() },
             Some(Value::Number(value)) => match value.as_i64().unwrap_or(-1) {
@@ -2559,7 +2559,7 @@ fn queue_device_events(state: &mut AgentState, user_list: &Value) {
             || (!explicit_state && online_field == Some(true));
         let unconfirmed = matches!(state_name.as_str(), "ONLINE_UNCONFIRM" | "ONLINE_UNCONFIRMED" | "UNCONFIRMED" | "UNKNOWN" | "SLEEPING" | "SLEEP" | "0" | "2");
         let neighbor_reachable = neighbors.iter().any(|row| {
-            device_mac(row.as_object().cloned().unwrap_or_default()).as_deref() == Some(mac.as_str())
+            row.as_object().and_then(device_mac).as_deref() == Some(mac.as_str())
                 && row.get("state").and_then(Value::as_str).map(|value| value.eq_ignore_ascii_case("REACHABLE")).unwrap_or(false)
         });
         let strong_positive = has_evidence(&wireless, &mac) || has_evidence(&fdb, &mac) || neighbor_reachable;
@@ -2603,7 +2603,7 @@ fn queue_device_events(state: &mut AgentState, user_list: &Value) {
         .map(|(mac, device)| event_payload("offline", mac, device)).collect::<Vec<_>>();
     offline_events.extend(events.iter().filter(|event| event.get("state").and_then(Value::as_str) == Some("offline"))
         .filter_map(|event| {
-            let mac = device_mac(event.as_object().cloned().unwrap_or_default())?;
+            let mac = event.as_object().and_then(device_mac)?;
             if previous_unknown.contains_key(&mac) { return None; }
             previous.get(&mac).map(|device| event_payload("offline", &mac, device))
         }));

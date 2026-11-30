@@ -21,6 +21,48 @@ os.environ["HUB_ADVERTISE_URL"] = "http://192.168.1.20:58443"
 import hub  # noqa: E402
 
 
+def test_device_hook_throttles_large_archive_writes(monkeypatch):
+    now = int(time.time())
+    state = {"deviceArchiveUpdatedAt": now}
+    archived = []
+    monkeypatch.setattr(hub, "check_hook_token", lambda: True)
+    monkeypatch.setattr(hub, "parse_ruijie_devices", lambda payload: ([{"mac": "02:00:00:00:00:01", "online": True}], 1))
+    monkeypatch.setattr(hub, "update_daily_online_durations", lambda rows: rows)
+    monkeypatch.setattr(hub, "parse_ipv6_neighbors", lambda payload: [])
+    monkeypatch.setattr(hub, "merge_ipv6_neighbors_to_archive", lambda rows: 0, raising=False)
+    monkeypatch.setattr(hub, "load_device_archive", lambda: {})
+    monkeypatch.setattr(hub, "hydrate_device_with_archive", lambda device, archive, state=None: device)
+    monkeypatch.setattr(hub, "attach_hub_local_ipv6_to_nas_devices", lambda rows: rows)
+    monkeypatch.setattr(hub, "archive_device_snapshots", lambda rows: archived.append(rows))
+    monkeypatch.setattr(hub, "build_watched_devices", lambda rows: [])
+    monkeypatch.setattr(hub, "load_json", lambda path, default: state if path == hub.STATE_FILE else default)
+    monkeypatch.setattr(hub, "save_json", lambda path, value: None)
+
+    client = hub.app.test_client()
+    assert client.post("/hook/ruijie/devices", json={}).status_code == 200
+    assert archived == []
+
+    state["deviceArchiveUpdatedAt"] = now - hub.DEVICE_ARCHIVE_WRITE_INTERVAL_SEC - 1
+    assert client.post("/hook/ruijie/devices", json={}).status_code == 200
+    assert len(archived) == 1
+
+
+def test_archive_device_snapshots_saves_once(monkeypatch):
+    archive = {}
+    saves = []
+    monkeypatch.setattr(hub, "load_device_archive", lambda: archive)
+    monkeypatch.setattr(hub, "save_device_archive", lambda value: saves.append(value))
+
+    hub.archive_device_snapshots([
+        {"mac": "02:00:00:00:00:01", "name": "Phone", "ip": "192.168.1.2"},
+        {"mac": "02:00:00:00:00:02", "name": "Laptop", "ip": "192.168.1.3"},
+    ])
+
+    assert len(saves) == 1
+    assert set(saves[0]) == {"02:00:00:00:00:01", "02:00:00:00:00:02"}
+    assert saves[0]["02:00:00:00:00:01"]["lastIp"] == "192.168.1.2"
+
+
 class HubSyncApiTests(unittest.TestCase):
     def setUp(self):
         self.client = hub.app.test_client()

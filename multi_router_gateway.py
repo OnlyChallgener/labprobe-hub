@@ -731,16 +731,19 @@ def make_registry_handler(config: dict, controller: DefaultRouterController | No
             return ""
 
         def route_auth(self) -> str:
-            """Which router a *device* credential belongs to, or empty.
+            """Which router a root-path credential belongs to, or empty.
 
-            Relays still push at the front door's root path because that is where their
-            Hub used to live. A HOOK key names exactly one router, so the root can route
-            it without guessing. A management key deliberately answers empty: an owner
-            key at the root still cannot say which router the caller meant, and pinning
-            it to one would resurrect the cross-data accident the 400 exists to prevent.
+            A HOOK key names exactly one router. A management key also names the
+            only worker when the gateway has exactly one router; with multiple
+            workers it must keep using /r/<id> so it cannot silently read the
+            default worker's data.
             """
             presented = self.credential(allow_hook_query=True)
-            if not presented or self.authorized():
+            if not presented:
+                return ""
+            if len(config["routers"]) == 1 and self.authorized():
+                return config["routers"][0]["routerId"]
+            if self.authorized():
                 return ""
             for router in config["routers"]:
                 if hmac.compare_digest(presented, router["hookToken"].encode("utf-8")):

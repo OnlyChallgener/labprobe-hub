@@ -1,0 +1,482 @@
+[
+  {
+    "path": "agent_presence_patch.py",
+    "bytes": 5673,
+    "sha256": "7c832327cfd5d359d5389bbf681a8c69d785f2ee597f9396ed5a6bb8dec8fe23"
+  },
+  {
+    "path": "assistant/__init__.py",
+    "bytes": 152,
+    "sha256": "186cec7548d94066b83aa6f83a6a165ad3b50f80848fb95e6ed46aa5d8ca6d28"
+  },
+  {
+    "path": "assistant/api.py",
+    "bytes": 98793,
+    "sha256": "ae10b5d4cc171c63e731cd5cb6c34ccad29d6cb3e2421cecba0d2706d49b791a"
+  },
+  {
+    "path": "assistant/catalog.py",
+    "bytes": 11356,
+    "sha256": "b2058c6c71afcdb4588cf210b88092bd1070fa403c7f0851301cec43c14f3027"
+  },
+  {
+    "path": "assistant/domains.py",
+    "bytes": 76767,
+    "sha256": "489128feb07fc37d67cfc13499722c7b990dbe2cc943b1fe80b6c699d99f00a1"
+  },
+  {
+    "path": "assistant/extend.py",
+    "bytes": 2063,
+    "sha256": "88b3cd1ca478104f315a98b72ca3dc126f3114670af933d186dfe1561d2755e6"
+  },
+  {
+    "path": "assistant/notifications.py",
+    "bytes": 8390,
+    "sha256": "7a502ecb8a8cb01cc1b0068c1b8a4a53050723b3d86b3bf5b68e824a07ee193e"
+  },
+  {
+    "path": "assistant/provider.py",
+    "bytes": 15327,
+    "sha256": "cc96096cc89b3f5aca857d28ad90b27e0cd14c6b346e8062ffea0184ae148b13"
+  },
+  {
+    "path": "assistant/security.py",
+    "bytes": 3876,
+    "sha256": "52040ee0d72b6010302fe3641e5e46d55e9b2a248b22f38fe273125426f4841c"
+  },
+  {
+    "path": "assistant/storage.py",
+    "bytes": 67601,
+    "sha256": "32361c153953351d02818efec7d4f6fdb377b3b54883a086572873ab87e36075"
+  },
+  {
+    "path": "assistant/tools.py",
+    "bytes": 25268,
+    "sha256": "f06889fc3f52a36d98a89a7eb2f4c93977ab5f4dfa8a1aa93f464407aa79058c"
+  },
+  {
+    "path": "child_guard_schedule.py",
+    "bytes": 9849,
+    "sha256": "c9a547291a718274453c633efc7012898d45e5ea14718b0224952d582e0a2947"
+  },
+  {
+    "path": "child_guard_service.py",
+    "bytes": 21033,
+    "sha256": "06724ef71f699032545a29fb419dc71ed3002d68166a6e0d7164384a3fb33a0d"
+  },
+  {
+    "path": "device_history_patch.py",
+    "bytes": 20710,
+    "sha256": "b5a6a99b201cbd06555cf99a5a9498a955beb46282e4f29bf4490672ef1e6611"
+  },
+  {
+    "path": "final_stability_patch.py",
+    "bytes": 15996,
+    "sha256": "f03606627967b8272470586a10f99c7a85d327972b7bdeb6fa3a81abb3ca5be5"
+  },
+  {
+    "path": "followup_stability_patch.py",
+    "bytes": 11855,
+    "sha256": "cf380fcfe322db36dac8e5acc57f7055fc493a208852244254d1992ad7953d7e"
+  },
+  {
+    "path": "http_response_compression.py",
+    "bytes": 1460,
+    "sha256": "1d8b0bbe79f1e2a0789cc73a514ab48402c70df358457ae67b0965219730f491"
+  },
+  {
+    "path": "https_core.py",
+    "bytes": 15173,
+    "sha256": "c85fcb280b6263910e719fbb03b760855f812bbbe418aa1dce3c7e92cd481268"
+  },
+  {
+    "path": "https_service.py",
+    "bytes": 27089,
+    "sha256": "f7d318ef1513325428cfe7adea6eed2ed36f6b850aaa0ddee3af1322b9355966"
+  },
+  {
+    "path": "hub.py",
+    "bytes": 295364,
+    "sha256": "73efd67c0acd248ba2bbd577c1ee2787e04f6aa7dc451b901003ec47f16a7aaf"
+  },
+  {
+    "path": "hub0934_fixes.py",
+    "bytes": 13749,
+    "sha256": "10723617188767826eb0331e326c90a2685c2e1662a8e57adb3dcd4d7476a51f"
+  },
+  {
+    "path": "hub0935_sync_fix.py",
+    "bytes": 14876,
+    "sha256": "8c58ece68f9f71e92d18bafcf3a2fa6f1b7bc8002a3349a59043039ab8acf37b"
+  },
+  {
+    "path": "hub_entry.py",
+    "bytes": 11930,
+    "sha256": "4edfe1e788d379f97d8a01c1a8d269d2ee1ad814b4c3be7d595eca23b2e08edd"
+  },
+  {
+    "path": "hub_realtime_ws.py",
+    "bytes": 12289,
+    "sha256": "1103a2087a8e412402f219eeb633ce5d0a4e67d56c3e8270f68f0ee7a90776d7"
+  },
+  {
+    "path": "ipv6_neighbor_archive_patch.py",
+    "bytes": 5290,
+    "sha256": "0bdb3542c3f98b5e44b3222179edc3ebae59fe658cb47f134ac4a94059e44656"
+  },
+  {
+    "path": "lab_ddns.py",
+    "bytes": 53818,
+    "sha256": "9497eda25b6cfb1a51dc67260420515c6613922aa09bed3bf858e80f1de9c485"
+  },
+  {
+    "path": "lab_ddns_providers.py",
+    "bytes": 28861,
+    "sha256": "52c92c7f98faa33caf42d422f44b74df5744a0055206f842b93d407c62aceef3"
+  },
+  {
+    "path": "lab_lucky.py",
+    "bytes": 38221,
+    "sha256": "34a87cf6d6b499ff2f4a23ac44982556c4f55f9c9d92d82a0e3b035be89dd297"
+  },
+  {
+    "path": "labprobe_storage.py",
+    "bytes": 23472,
+    "sha256": "9b213a63c8f9b0f1ea2f2916c7eb5c02f2817064ff3d521900bdf1cab2738f89"
+  },
+  {
+    "path": "labrelay_sync_patch.py",
+    "bytes": 24431,
+    "sha256": "8146c1e38884ca50e14b2750dc53a6e331d9763bb0a2ebe55e6e3fbb8d13f936"
+  },
+  {
+    "path": "multi_router_gateway.py",
+    "bytes": 53169,
+    "sha256": "868dbe0ad3b5958b34c5a3f46412b8a560170801e64dd39bd3c5c94b142ced53"
+  },
+  {
+    "path": "official_child_guard.py",
+    "bytes": 51627,
+    "sha256": "b844740799f429f83e9752d2c0d815518b0eeaf70ae12aa573dc89c826d7d97b"
+  },
+  {
+    "path": "portmap_firewall.py",
+    "bytes": 12280,
+    "sha256": "1d0e3c6eddea1af246f01861ec8c3a302324dfc61924ff9d39d7cbe2cfabeca1"
+  },
+  {
+    "path": "portmap_persistence_patch.py",
+    "bytes": 2583,
+    "sha256": "69cd112471536b9956773f30ec020251a7e6b9ffd503c2c121851cfa240291c9"
+  },
+  {
+    "path": "rdpi_signature_service.py",
+    "bytes": 73530,
+    "sha256": "2706042de387a665d33fd7426fa99ae9918fdd042d853a47cd4bc86a10f02836"
+  },
+  {
+    "path": "router/__init__.py",
+    "bytes": 53,
+    "sha256": "9b2eeca94211fc075231264e7d7f1750714ccefd9294f5c7f1574dd9b1c2e2bc"
+  },
+  {
+    "path": "router/firewall_automation.py",
+    "bytes": 29481,
+    "sha256": "79efe542d9194a05ba68aeef15a703e10b05ca28f0e1353c36d8c71a5ea94a2a"
+  },
+  {
+    "path": "router/ipv6/__init__.py",
+    "bytes": 157,
+    "sha256": "53afa4c8e6d8115ec5c3740fdc73d97d253e90cbb458bdac9300c4cd89d49269"
+  },
+  {
+    "path": "router/ipv6/api.py",
+    "bytes": 2307,
+    "sha256": "d9043c440c2c1d7153aa4526d5a4a24e1fbbb9b5225a02f02dd1e89e531c2aec"
+  },
+  {
+    "path": "router/ipv6/mapper.py",
+    "bytes": 10461,
+    "sha256": "6ad803a535183ddadac4523ea84fb6b254c0a296d2cd3b522ec80fbae5c3f9ee"
+  },
+  {
+    "path": "router/ipv6/models.py",
+    "bytes": 2916,
+    "sha256": "ad1faa0ba06d591e92f5123f4cd163c66d9189adce1b2c9b7bffcdfc55a93cc9"
+  },
+  {
+    "path": "router/ipv6/service.py",
+    "bytes": 2223,
+    "sha256": "1f3aa91db298ff3663534d3fbe8cb6a74b3dabc37e2e958065a16a189b66cccf"
+  },
+  {
+    "path": "router_be72_auth_patch.py",
+    "bytes": 13010,
+    "sha256": "b805c04ab9e6d774fd54ded1f2f86930ec4a90a1d5109dacc91aa5f2fcda4ac7"
+  },
+  {
+    "path": "router_be72_sid_wire_patch.py",
+    "bytes": 7578,
+    "sha256": "1ea7e98177f059cdeb95cc5fed49843a7b9607d6c804da004fda97d6ec2637a5"
+  },
+  {
+    "path": "router_build024_fix.py",
+    "bytes": 3363,
+    "sha256": "022397500fa255d2376e8540493f86ead20ae1f3f7ffe83f836756f153eff4df"
+  },
+  {
+    "path": "router_capabilities.py",
+    "bytes": 2040,
+    "sha256": "892a44380fed61f986f7461c4dd753e7aea67ee9def6e803085c347f25e23d5e"
+  },
+  {
+    "path": "router_compat.py",
+    "bytes": 28148,
+    "sha256": "c2efe1cd05ad9f1392b66652b6b1a0540ed3cc29a6a93e9ef6ca532d4f01a721"
+  },
+  {
+    "path": "router_config_sync_patch.py",
+    "bytes": 9548,
+    "sha256": "9636d85961eaef4382ffafc3e865a8db3fa9dd38e075265eb82c5e6fe85d89d3"
+  },
+  {
+    "path": "router_control_actor_patch.py",
+    "bytes": 6069,
+    "sha256": "d3445828b91e149c0895594bb2bc9125ce498da5bab160f7f8beb7b211f6e443"
+  },
+  {
+    "path": "router_control_scheduler_patch.py",
+    "bytes": 1183,
+    "sha256": "ebe1a5c71c2338b32642ed499a4b4c7397780833b6160d2c0a3339a37e9609ac"
+  },
+  {
+    "path": "router_core/__init__.py",
+    "bytes": 1300,
+    "sha256": "d9ffa7e2576dccf4317164486b69424e7cdea5bffd81b3c453ace65f6a06edb5"
+  },
+  {
+    "path": "router_core/cache/__init__.py",
+    "bytes": 91,
+    "sha256": "83812064e73d00b5fed53b5e98ba112279380753b14f5efcb7b683688811261d"
+  },
+  {
+    "path": "router_core/cache/router_cache.py",
+    "bytes": 3766,
+    "sha256": "d2203ae3d016a756e3ffb1f127cedd8241b2cf582025d145b7c700af2a88a680"
+  },
+  {
+    "path": "router_core/contracts.py",
+    "bytes": 11637,
+    "sha256": "203b8184fdaae9a87757455d4b6bff77c43c470058fa10f272e6def7e759e385"
+  },
+  {
+    "path": "router_core/ddns_status.py",
+    "bytes": 3972,
+    "sha256": "2c3d13abae75a97f3b48da11f2dc6fd9c2e29d2afeece4e38b6d7bc8681184af"
+  },
+  {
+    "path": "router_core/driver/__init__.py",
+    "bytes": 396,
+    "sha256": "5c9686ab762a20edc37feaf30fdf0692c8df9b655844e03e2dd420df10821c7f"
+  },
+  {
+    "path": "router_core/driver/base.py",
+    "bytes": 4487,
+    "sha256": "d18f60c8d59b0a0363a8206b5e5266f10b40a457610df6718644e3b02bb9db37"
+  },
+  {
+    "path": "router_core/driver/reyee.py",
+    "bytes": 58143,
+    "sha256": "43b7ef33608baff823d990677bff094a23b0229c3a8673ea04887dda6dbd8c2f"
+  },
+  {
+    "path": "router_core/driver/reyee_rpc.py",
+    "bytes": 8747,
+    "sha256": "0168a8fc6a90d3dd2d42e970355533e56948780d3b0dc060367176e5f2a17a7c"
+  },
+  {
+    "path": "router_core/driver/reyee_session.py",
+    "bytes": 15501,
+    "sha256": "18bb3fcbec300307dc91ece726ec8f9e7adcce8a5842a46762d18bd8ebaa238a"
+  },
+  {
+    "path": "router_core/errors.py",
+    "bytes": 3617,
+    "sha256": "1552ec902bd499ec1f2b173d6648c5e770b143ec1dffc66e739d1346baa3b2ff"
+  },
+  {
+    "path": "router_core/extension/__init__.py",
+    "bytes": 90,
+    "sha256": "323c4cb24671ebe6e0841d421970f9e6b9b874a5023183a18fb64b0f21fa2461"
+  },
+  {
+    "path": "router_core/extension/interface.py",
+    "bytes": 1157,
+    "sha256": "6ab6e41640856bda64f8b7fb266ff983620f0a7b5e342479f622051e22a56407"
+  },
+  {
+    "path": "router_core/realtime/__init__.py",
+    "bytes": 118,
+    "sha256": "7556d1f2ca5496dc517083f3f1b37dc00a61c6b042dbd94fe74dca9c0e91a0da"
+  },
+  {
+    "path": "router_core/realtime/router_realtime.py",
+    "bytes": 18178,
+    "sha256": "8905971542a3ab91dace5ec2698940a1f86288c8305310f338fc2d4458a2a27e"
+  },
+  {
+    "path": "router_core/service/__init__.py",
+    "bytes": 151,
+    "sha256": "81741ae0c7fa062f316e43b9a90c5fa5422bf0e98be6f4dbe10b9a8db38a7ae2"
+  },
+  {
+    "path": "router_core/service/blueprint.py",
+    "bytes": 9582,
+    "sha256": "be67732c2aa73aa958f939d31ecb581645626596986218f69a55ef398e906638"
+  },
+  {
+    "path": "router_core/service/router_service.py",
+    "bytes": 13906,
+    "sha256": "2ac04d0af93efa46296fd5cb7f0f8f0ebb9ce3bd1dfbea5995dbdc1f5d7911d8"
+  },
+  {
+    "path": "router_core/session/__init__.py",
+    "bytes": 82,
+    "sha256": "94209a8fece134ab679a5a676ab52f3ec13a8535a5e0e9e1c1fcf285eaade558"
+  },
+  {
+    "path": "router_core/session/interface.py",
+    "bytes": 786,
+    "sha256": "dd7135985632c495f97f5743dc64fcda0404eca0fae091a8303e528d1fe21d1a"
+  },
+  {
+    "path": "router_core/wan.py",
+    "bytes": 19852,
+    "sha256": "afb30c6eb4c7be425fd1e713532196d55bf5512b2943183ec1c904dc53813b8e"
+  },
+  {
+    "path": "router_core/wan_telemetry.py",
+    "bytes": 8866,
+    "sha256": "12a3579b4fb95f1f4d368ff69d3e3b17297721ff9f055883faa892dee65f95da"
+  },
+  {
+    "path": "router_developer_flow_patch.py",
+    "bytes": 13278,
+    "sha256": "99abd389e32f4866558443881c874eb22904a5f6105ae793989cafd3a8a1139a"
+  },
+  {
+    "path": "router_device_live_sync_patch.py",
+    "bytes": 11007,
+    "sha256": "889810dfd4e006fbc7777275fa649d512ed18860df65edefc22de849ea3d1a26"
+  },
+  {
+    "path": "router_fast_watchdog_patch.py",
+    "bytes": 6052,
+    "sha256": "5a28cae1c91828921382d4c8bc7a9adac086d6aeec68f176bb121cbc5ccd9f1e"
+  },
+  {
+    "path": "router_http_developer_transport_patch.py",
+    "bytes": 3836,
+    "sha256": "2dc8ed3d918c92a887a64a9355220ca000195871fde32b72988038a83ced4dd9"
+  },
+  {
+    "path": "router_lite_realtime_patch.py",
+    "bytes": 14060,
+    "sha256": "43141a3d6a38d6d59290201342fd35c5ef27b92f7795ba0f30bb0ec74d56f21b"
+  },
+  {
+    "path": "router_native_features_patch.py",
+    "bytes": 22024,
+    "sha256": "11de5660b424df339d7988379aaa380337c30f44189b0a64812266afc05865f6"
+  },
+  {
+    "path": "router_realtime_stability_patch.py",
+    "bytes": 13316,
+    "sha256": "39d54c5bf137242d32dfa88501276ff10457c85318c675d974220ef240fcf662"
+  },
+  {
+    "path": "router_relay_credentials_patch.py",
+    "bytes": 24808,
+    "sha256": "681e165a017b695370e181614a6feb26a990b3641b00bf8471f9efc3a7aa460c"
+  },
+  {
+    "path": "router_rpc.py",
+    "bytes": 52415,
+    "sha256": "e64b0e9eed444a80dbcfe6ab0c300160d58a32749ba57e692ef33ed31e83e87b"
+  },
+  {
+    "path": "router_rpc_v010.py",
+    "bytes": 17119,
+    "sha256": "db83f64776778a03b91d0108fff170538582a24a52b70cbdba18a244ff0a4679"
+  },
+  {
+    "path": "router_rpc_v099.py",
+    "bytes": 17665,
+    "sha256": "b982dd8ab071cf0dd61eccf1e2b6edc8c222938899a4157ab342ab4756bc3f65"
+  },
+  {
+    "path": "router_slow_cache_patch.py",
+    "bytes": 6788,
+    "sha256": "023e4cfd6649f07067211a5f569479cfc987f0e0608160fd52d99902242cf5ff"
+  },
+  {
+    "path": "router_task_manager_patch.py",
+    "bytes": 22367,
+    "sha256": "5177bfe84181fc1a06775637174b4787e721037e27c317e017bc4902083d88f5"
+  },
+  {
+    "path": "router_ws_patch.py",
+    "bytes": 36101,
+    "sha256": "5b853dc6de19b598706d808fc492987c71d43c82907cc3081cc06fd53f1e3063"
+  },
+  {
+    "path": "scripts/docker_preflight.py",
+    "bytes": 5712,
+    "sha256": "6547372703670e32a4c9a49a17e0894bfaefce557fabc458fee4d67650f16473"
+  },
+  {
+    "path": "scripts/repair_storage.py",
+    "bytes": 2141,
+    "sha256": "c15e98040dfbcd76c0bea03cda5b25e6738fed0ed13a5f7d55a11940971b3443"
+  },
+  {
+    "path": "shinya_compat.py",
+    "bytes": 8640,
+    "sha256": "10f80a3d0232dc6e6bff862d0fe5e23010524dc6915fd20bc8925975ba860171"
+  },
+  {
+    "path": "speedtest_service.py",
+    "bytes": 24919,
+    "sha256": "e7580d3c92bdb1baae225de00c10c2f7f2f90aa630efe3d242768954733de331"
+  },
+  {
+    "path": "stun_port_config_patch.py",
+    "bytes": 8718,
+    "sha256": "98a4807623b3ffddeab17d62a3a5727a61c5c65b0d539a0a9da06d274d495f58"
+  },
+  {
+    "path": "stun_service.py",
+    "bytes": 72188,
+    "sha256": "efb7c550bbe0f262220ec2673540fefc096ce99700ce37dd7ddab476f82b978a"
+  },
+  {
+    "path": "tcp_session_service.py",
+    "bytes": 30443,
+    "sha256": "c72b71ce7e0d658a05fd83de97919a656f9dd8149ac4acd2bb81fca98d3849e7"
+  },
+  {
+    "path": "tools/repair_device_history.py",
+    "bytes": 6744,
+    "sha256": "4d79f37161f321ceed1db627cccc0d21ebfb63f3217c0bcaae77da2bde5b891f"
+  },
+  {
+    "path": "usage_aggregate.py",
+    "bytes": 142164,
+    "sha256": "0ee4557e492d7b6ebdf674eed9167878e29f9cfc50993667e583a6be8ab7be0b"
+  },
+  {
+    "path": "wireguard_service.py",
+    "bytes": 59482,
+    "sha256": "c1a7a2138b8c90b67f914516871eb025173933a1bec11e5478b993b4740dd6e2"
+  }
+]

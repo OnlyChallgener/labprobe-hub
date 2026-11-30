@@ -1,6 +1,9 @@
+import concurrent.futures
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import labprobe_storage
 from labprobe_storage import SQLiteStore
@@ -76,6 +79,67 @@ class SQLiteRetentionTests(unittest.TestCase):
         }
         store.save(data / "state.json", changed_address)
         self.assertEqual(self.revision_count(store), after_first + 1)
+
+    def test_concurrent_saves_are_serialized_by_sqlite_without_lost_updates(self):
+        temp, store, data = self.make_store()
+        self.addCleanup(temp.cleanup)
+        path = data / "settings.json"
+        baseline = self.revision_count(store)
+
+        def write(value):
+            return store.save(path, {"value": value})
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            revisions = list(pool.map(write, range(80)))
+
+        self.assertEqual(len(set(revisions)), 80)
+        self.assertEqual(self.revision_count(store), baseline + 80)
+        self.assertIn(store.load(path, {})["value"], range(80))
+
+    def test_load_does_not_wait_for_document_write_lock(self):
+        temp, store, data = self.make_store()
+        self.addCleanup(temp.cleanup)
+        path = data / "settings.json"
+        store.save(path, {"keep": True})
+        entered = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        result = {}
+
+        def hold_lock():
+            with store._lock:
+                entered.set()
+                release.wait(timeout=2)
+
+        def read_document():
+            result["value"] = store.load(path, None)
+            finished.set()
+
+        owner = threading.Thread(target=hold_lock, daemon=True)
+        owner.start()
+        self.assertTrue(entered.wait(timeout=1))
+        reader = threading.Thread(target=read_document, daemon=True)
+        reader.start()
+        try:
+            self.assertTrue(finished.wait(timeout=1))
+            self.assertEqual(result["value"], {"keep": True})
+        finally:
+            release.set()
+            owner.join(timeout=1)
+            reader.join(timeout=1)
+
+    def test_checkpoint_runs_without_document_lock(self):
+        temp, store, data = self.make_store()
+        self.addCleanup(temp.cleanup)
+        called = []
+
+        def checkpoint():
+            self.assertFalse(store._lock._is_owned())
+            called.append(True)
+
+        with patch.object(store, "_checkpoint_if_due", side_effect=checkpoint):
+            store.save(data / "settings.json", {"keep": True})
+        self.assertEqual(called, [True])
 
     def test_revision_row_cap_requests_full_sync_for_old_cursor(self):
         temp, store, data = self.make_store()

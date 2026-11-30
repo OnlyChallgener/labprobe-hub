@@ -100,6 +100,7 @@ class RouterDeviceLiveSync:
     def _hydrate(self, payload: Dict[str, Any]) -> tuple[List[Dict[str, Any]], int]:
         online, total = self.hub.parse_ruijie_devices(payload)
         archive = self.hub.load_device_archive()
+        state_doc = self.hub.load_json(self.hub.STATE_FILE, {})
         stamp = self.hub.now_str()
         now_epoch = int(time.time())
         today = date.today().isoformat()
@@ -113,7 +114,7 @@ class RouterDeviceLiveSync:
             }
         rows: List[Dict[str, Any]] = []
         for device in online:
-            row = self.hub.hydrate_device_with_archive(device, archive)
+            row = self.hub.hydrate_device_with_archive(device, archive, state=state_doc)
             raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
             mac = self.hub.norm_mac(row.get("mac"))
             old = previous.get(mac, {})

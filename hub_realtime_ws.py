@@ -94,7 +94,7 @@ class HubRealtimeWebSocketService:
         if not isinstance(rows, list):
             return frame
         if kind == "devices":
-            fields = ("mac", "uploadBps", "downloadBps", "connectionCount", "onlineState", "coverage")
+            fields = ("mac", "uploadBps", "downloadBps", "connectionCount")
             compact = {
                 key: payload[key]
                 for key in ("ok", "sampleEpochMs", "sampleAgeMs", "onlineDeviceCount", "delta", "stale", "source")
@@ -108,7 +108,7 @@ class HubRealtimeWebSocketService:
         else:
             compact = dict(payload)
             compact["devices"] = [
-                {key: value for key, value in row.items() if key not in {"raw", "ipv6Records", "evidence"}}
+                {key: value for key, value in row.items() if key not in {"raw", "ipv6Records"}}
                 for row in rows if isinstance(row, dict)
             ]
             message["data"] = compact

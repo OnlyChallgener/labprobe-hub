@@ -38,7 +38,7 @@ from child_guard_service import (
 )
 
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
-APP_VERSION = "0.14.9"
+APP_VERSION = "0.14.11"
 PORT = int(os.environ.get("PORT", "58443"))
 BASE_DIR = Path(os.environ.get("LABPROBE_BASE_DIR", ".")).resolve()
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR", str(BASE_DIR / "config"))).resolve()
@@ -75,8 +75,10 @@ install_json_compression(app)
 
 DATA_LOCK = threading.RLock()
 ROUTER_DASHBOARD_LOCK = threading.RLock()
+DEVICE_INGEST_LOCK = threading.RLock()
 REFRESH_LOCK = threading.RLock()
 PORTMAP_MUTATION_LOCK = threading.RLock()
+DEVICE_ARCHIVE_WRITE_INTERVAL_SEC = 60
 
 # The request-wide lock exists for legacy load/modify/save handlers that do not
 # yet own a narrower service lock. Never hold it while a request streams or
@@ -88,13 +90,13 @@ DATA_LOCK_BYPASS_PREFIXES = (
     "/api/ai/notifications",
     "/api/ai/notifications/stream",
     "/api/agent/update/status",
+    "/hook/ruijie/devices",
+    "/api/portmaps",
+    "/api/ddns",
     "/api/stun",
     "/api/router/stun",
     "/api/wireguard",
     "/api/router/wireguard",
-    # Retired Relay poll path. It has no route in this Hub version and must not
-    # queue behind the request-wide lock before returning its 404.
-    "/api/router/speedtest/commands",
     "/api/tcp-session-test",
     "/api/router/tcp-session-test",
     "/api/router/child-guard",
@@ -438,6 +440,10 @@ def lock_request_data():
     # High-frequency telemetry and services with their own narrow locks must not
     # be coupled to unrelated state synchronization.
     g.data_lock_acquired = False
+    if request.path.startswith("/api/router/") and not (
+        request.path == "/api/router/config" and request.method != "GET"
+    ):
+        return
     if not request_uses_data_lock(request.path):
         return
     if not DATA_LOCK.acquire(timeout=DATA_LOCK_REQUEST_TIMEOUT_SECONDS):
@@ -473,12 +479,11 @@ def time_to_epoch(v: Any) -> float:
 
 
 def load_json(path: Path, default: Any) -> Any:
-    with DATA_LOCK:
-        try:
-            return STORE.load(path, default)
-        except Exception as exc:
-            LOGGER.error("database read failed key=%s error=%s", path.name, exc)
-            return default
+    try:
+        return STORE.load(path, default)
+    except Exception as exc:
+        LOGGER.error("database read failed key=%s error=%s", path.name, exc)
+        return default
 
 
 def _compact_runtime_document(value: Any) -> Any:
@@ -501,10 +506,9 @@ def save_json(path: Path, data: Any) -> None:
     # SQLite 事务同时保存文档和 revision；旧 JSON 仅保留在迁移备份中。
     if path in {STATE_FILE, DEVICES_FILE}:
         data = _compact_runtime_document(data)
-    with DATA_LOCK:
-        revision = STORE.save(path, data)
-        if path in {STATE_FILE, DEVICES_FILE, EVENTS_FILE}:
-            MQTT_PUBLISHER.notify_revision(revision)
+    revision = STORE.save(path, data)
+    if path in {STATE_FILE, DEVICES_FILE, EVENTS_FILE}:
+        MQTT_PUBLISHER.notify_revision(revision)
 
 
 def load_config() -> Dict[str, Any]:
@@ -860,9 +864,7 @@ def norm_mac(mac: Optional[str]) -> str:
 
 
 def prefer_name(item: Dict[str, Any]) -> str:
-    # Manual aliases and real host names are stronger evidence than a firmware
-    # recommendation (which is often only a coarse device class).
-    for key in ["devUserDefine", "deviceAliasName", "name", "hostName", "hostname", "devRecommend", "manufacture", "mac"]:
+    for key in ["devUserDefine", "devRecommend", "hostName", "name", "manufacture", "mac"]:
         v = item.get(key)
         if v not in [None, ""]:
             return str(v)
@@ -1027,12 +1029,13 @@ def today_online_seconds_from_item(item: Dict[str, Any], now: Optional[datetime]
     midnight = datetime.combine(now.date(), datetime.min.time())
     seconds_since_midnight = max(0, int((now - midnight).total_seconds()))
 
+    active = to_int(item.get("activeTime") or item.get("onlineDurationSec") or item.get("durationSec"), 0)
     start = parse_time_safe(item.get("onlinetime") or item.get("onlineSince") or item.get("startTime"))
     if start:
         window_start = max(start, midnight)
         return max(0, min(seconds_since_midnight, int((now - window_start).total_seconds())))
-    # activeTime/onlineDuration are firmware counters with the same time-base
-    # semantics; they are not evidence of continuous presence or network activity.
+    if active > 0:
+        return min(active, seconds_since_midnight)
     return 0
 
 
@@ -1075,13 +1078,11 @@ def update_daily_online_durations(devices: List[Dict[str, Any]], now: Optional[d
         if not isinstance(entry, dict):
             entries[mac] = {"seconds": 0, "online": False, "lastSampleEpoch": now_epoch}
             continue
-        if mac not in by_mac or by_mac[mac].get("online") is not True:
+        if mac not in by_mac:
             entry["online"] = False
             entry["lastSampleEpoch"] = now_epoch
 
     for mac, dev in by_mac.items():
-        if dev.get("online") is not True:
-            continue
         raw = dev.get("raw") if isinstance(dev.get("raw"), dict) else dev
         seed = today_online_seconds_from_item(raw, now)
         entry = entries.get(mac) if isinstance(entries.get(mac), dict) else {}
@@ -1426,11 +1427,10 @@ def save_device_archive(data: Dict[str, Dict[str, Any]]) -> None:
     save_json(DEVICE_ARCHIVE_FILE, dict(items))
 
 
-def archive_device_snapshot(dev: Dict[str, Any]) -> None:
+def _archive_device_snapshot(archive: Dict[str, Dict[str, Any]], dev: Dict[str, Any]) -> None:
     mac = norm_mac(dev.get("mac"))
     if not mac:
         return
-    archive = load_device_archive()
     old = archive.get(mac, {})
     keep_keys = [
         "name", "mac", "ip", "lastIp", "ssid", "band", "rssi", "rxrate", "channel",
@@ -1452,17 +1452,30 @@ def archive_device_snapshot(dev: Dict[str, Any]) -> None:
         old = dict(old)
         for key in ["todayUpload", "todayDownload", "todayTraffic", "dailyUpBytes", "dailyDownBytes"]:
             old.pop(key, None)
-    # 在线时把 ip 同步成 lastIp；离线时保留旧 lastIp，不被 None 覆盖。
     if clean_saved_value(snap.get("ip")):
         snap["lastIp"] = snap.get("ip")
     merged = merge_non_empty(old, snap)
     merged["mac"] = mac
     merged["archivedAt"] = now_str()
     archive[mac] = merged
+
+
+def archive_device_snapshots(devices: List[Dict[str, Any]]) -> None:
+    archive = load_device_archive()
+    for dev in devices:
+        _archive_device_snapshot(archive, dev)
     save_device_archive(archive)
 
 
-def hydrate_device_with_archive(dev: Dict[str, Any], archive: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+def archive_device_snapshot(dev: Dict[str, Any]) -> None:
+    archive_device_snapshots([dev])
+
+
+def hydrate_device_with_archive(
+    dev: Dict[str, Any],
+    archive: Optional[Dict[str, Dict[str, Any]]] = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     mac = norm_mac(dev.get("mac"))
     if not mac:
         return dev
@@ -1473,9 +1486,9 @@ def hydrate_device_with_archive(dev: Dict[str, Any], archive: Optional[Dict[str,
     out = dict(dev)
     # 离线设备长期保留最后一次有效信息；在线设备只补缺失字段。
     hydrate_keys = [
-        "name", "lastIp", "ssid", "band", "rssi", "rxrate", "channel", "connectType", "connectTypeHistorical", "onlineSince",
-        "activeTimeSec", "activeTimeKind", "firmwareState", "coverage", "observedAt", "presenceSource",
-        "hostName", "devType", "devModel", "osType", "manufacture", "devRecommend", "deviceAliasName",
+        "name", "lastIp", "ssid", "band", "rssi", "rxrate", "channel", "connectType", "onlineSince",
+        "onlineDurationText", "lastSeenAt",
+        "hostName", "devType", "osType", "manufacture", "devRecommend",
         "ipv6", "ipv6Address", "globalIpv6", "ipv6List", "ipv6Records", "ipv6UpdatedAt", "ndpState", "ndpDev", "wolMode",
         "totalUpload", "totalDownload", "realtimeTraffic", "upBytes", "downBytes", "trafficUpdatedAt", "trafficText",
     ]
@@ -1487,20 +1500,30 @@ def hydrate_device_with_archive(dev: Dict[str, Any], archive: Optional[Dict[str,
         if not clean_saved_value(out.get(k)) and clean_saved_value(old.get(k)):
             out[k] = old.get(k)
 
-    # v0.7.9: union firmware, NDP and DHCPv6 evidence. FAILED/expired records
-    # remain visible in history but never leak into the current target fields.
-    current_prefixes = normalize_ipv6_prefixes((load_json(STATE_FILE, {}).get("router") or {}).get("lanIpv6Prefixes") or [])
-    _merge_device_ipv6_records(out, old, current_prefixes)
-    if "onlineState" not in out and clean_saved_value(old.get("onlineState")):
-        out["onlineState"] = old.get("onlineState")
-    if "online" not in out and old.get("online") in (True, False, None):
-        out["online"] = old.get("online")
-    if not clean_saved_value(out.get("connectType")) and clean_saved_value(old.get("connectType")):
-        archived_type = clean_saved_value(old.get("connectType")).lower()
-        firmware_state = _firmware_presence({"state": out.get("firmwareState")})
-        archived_is_confirmed = old.get("connectTypeHistorical") is False
-        if not (firmware_state and archived_type in {"wire", "wired"} and not archived_is_confirmed):
-            out["connectType"] = old.get("connectType")
+    # v0.7.9: expose the preferred global IPv6 as flat fields too, because
+    # older/newer APP builds may read either ipv6 or ipv6List.
+    state = state if isinstance(state, dict) else load_json(STATE_FILE, {})
+    current_prefixes = normalize_ipv6_prefixes((state.get("router") or {}).get("lanIpv6Prefixes") or [])
+    ipv6_records = normalize_ipv6_records(out.get("ipv6Records") or old.get("ipv6Records") or [], current_prefixes)
+    if ipv6_records:
+        best = pick_primary_ipv6(ipv6_records)
+        ordered = [best] + [r["ip"] for r in sorted(ipv6_records, key=score_ipv6_record, reverse=True) if r.get("ip") != best]
+        out["ipv6Records"] = ipv6_records
+        out["ipv6List"] = normalize_ipv6_list(ordered)
+        if best:
+            out["ipv6"] = best
+            out["ipv6Address"] = best
+            out["globalIpv6"] = best
+
+    ipv6_list = normalize_ipv6_list(out.get("ipv6List") or old.get("ipv6List") or [])
+    if ipv6_list:
+        out["ipv6List"] = ipv6_list
+        if not clean_saved_value(out.get("ipv6")):
+            out["ipv6"] = ipv6_list[0]
+        if not clean_saved_value(out.get("ipv6Address")):
+            out["ipv6Address"] = ipv6_list[0]
+        if not clean_saved_value(out.get("globalIpv6")):
+            out["globalIpv6"] = ipv6_list[0]
     if not bool(out.get("online")):
         if not clean_saved_value(out.get("ip")) and clean_saved_value(old.get("lastIp") or old.get("ip")):
             out["lastIp"] = old.get("lastIp") or old.get("ip")
@@ -1511,12 +1534,14 @@ def hydrate_device_with_archive(dev: Dict[str, Any], archive: Optional[Dict[str,
 
 def hydrate_watched_list(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     archive = load_device_archive()
-    return [hydrate_device_with_archive(d, archive) for d in (items or [])]
+    state = load_json(STATE_FILE, {})
+    return [hydrate_device_with_archive(d, archive, state=state) for d in (items or [])]
 
 
 def archived_offline_devices(
     online: Optional[List[Dict[str, Any]]] = None,
     archive: Optional[Dict[str, Dict[str, Any]]] = None,
+    state: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Return the last known snapshot for devices no longer reported online.
 
@@ -1525,21 +1550,19 @@ def archived_offline_devices(
     keeps per-client dismissals local, so deleting a card never destroys history.
     """
     archive = archive if archive is not None else load_device_archive()
+    state = state if isinstance(state, dict) else load_json(STATE_FILE, {})
     online_macs = {norm_mac(item.get("mac")) for item in (online or []) if norm_mac(item.get("mac"))}
     rows: List[Dict[str, Any]] = []
     for mac, snapshot in archive.items():
         normalized_mac = norm_mac(mac or snapshot.get("mac"))
         if not normalized_mac or normalized_mac in online_macs:
             continue
-        if snapshot.get("onlineState") == "unknown" or (snapshot.get("online") is None and "onlineState" in snapshot and snapshot.get("onlineState") != "offline"):
-            continue
         item = dict(snapshot)
         item["mac"] = normalized_mac
         item["online"] = False
-        item["onlineState"] = "offline"
         item["offlineAt"] = clean_saved_value(item.get("offlineAt")) or clean_saved_value(item.get("archivedAt"))
         item["lastSeenAt"] = clean_saved_value(item.get("lastSeenAt")) or item["offlineAt"]
-        rows.append(hydrate_device_with_archive(item, archive))
+        rows.append(hydrate_device_with_archive(item, archive, state=state))
     rows.sort(
         key=lambda item: clean_saved_value(item.get("offlineAt") or item.get("lastSeenAt") or item.get("archivedAt")),
         reverse=True,
@@ -1807,8 +1830,8 @@ def ipv6_reachability_score(state: Any) -> int:
         return 20
     if s in ["DELAY", "PROBE"]:
         return 12
-    if s in ["STALE", "DADFAILED", "TENTATIVE", "DEPRECATED"]:
-        return 4 if s == "STALE" else -20
+    if s == "STALE":
+        return 4
     if s == "FAILED":
         return -30
     return 0
@@ -1837,6 +1860,8 @@ def score_ipv6_record(rec: Dict[str, Any]) -> int:
     source = str(rec.get("source") or "")
     if "hub_local" in source:
         score += 160
+    if rec.get("primary"):
+        score += 120
     if "crosscheck" in source.lower():
         score -= 80
     if "dhcp" in source.lower():
@@ -1849,25 +1874,8 @@ def score_ipv6_record(rec: Dict[str, Any]) -> int:
     return score
 
 
-def usable_ipv6_record(rec: Dict[str, Any]) -> bool:
-    """Whether firmware metadata still permits using this as a live target."""
-    state = clean_saved_value(rec.get("state") or rec.get("ndState")).upper()
-    if state in {"FAILED", "DADFAILED", "TENTATIVE", "DEPRECATED", "INVALID"}:
-        return False
-    if rec.get("historical") and not is_ula_ipv6(clean_saved_value(rec.get("ip"))):
-        return False
-    valid_until = parse_time_safe(rec.get("validUntil"))
-    if valid_until and valid_until <= datetime.now(BEIJING_TZ).replace(tzinfo=None):
-        return False
-    return score_ipv6_record(rec) > -9999
-
-
-def current_ipv6_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    return [r for r in records if usable_ipv6_record(r)]
-
-
 def pick_primary_ipv6(records: List[Dict[str, Any]]) -> str:
-    valid = current_ipv6_records(records)
+    valid = [r for r in records if score_ipv6_record(r) > -9999]
     if not valid:
         return ""
     valid.sort(key=lambda r: (score_ipv6_record(r), time_to_epoch(r.get("lastReachable") or r.get("lastSeen"))), reverse=True)
@@ -1895,8 +1903,8 @@ def normalize_ipv6_records(records: Any, current_prefixes: Optional[List[str]] =
         current_prefix = ipv6_in_prefixes(ip, current_prefixes) if current_prefixes else bool(item.get("currentPrefix"))
         rec = {
             "ip": ip,
-            "firstSeen": clean_saved_value(item.get("firstSeen") or item.get("seenAt") or item.get("lastSeen")),
-            "lastSeen": clean_saved_value(item.get("lastSeen") or item.get("seenAt")),
+            "firstSeen": clean_saved_value(item.get("firstSeen") or item.get("seenAt") or item.get("lastSeen")) or now_str(),
+            "lastSeen": clean_saved_value(item.get("lastSeen") or item.get("seenAt")) or now_str(),
             "lastReachable": clean_saved_value(item.get("lastReachable")),
             "source": source,
             "state": state,
@@ -1904,9 +1912,6 @@ def normalize_ipv6_records(records: Any, current_prefixes: Optional[List[str]] =
             "currentPrefix": current_prefix,
             "temporary": bool(item.get("temporary")) or is_temporary_ipv6(ip, source),
             "primary": bool(item.get("primary")),
-            "validUntil": clean_saved_value(item.get("validUntil") or item.get("preferredUntil")),
-            "validLifetimeSec": item.get("validLifetimeSec"),
-            "preferredLifetimeSec": item.get("preferredLifetimeSec"),
         }
         if not rec["lastReachable"] and state.upper() in ["REACHABLE", "DELAY", "PROBE"]:
             rec["lastReachable"] = rec["lastSeen"]
@@ -1917,29 +1922,7 @@ def normalize_ipv6_records(records: Any, current_prefixes: Optional[List[str]] =
         out.append(rec)
     dedup: Dict[str, Dict[str, Any]] = {}
     for rec in out:
-        old = dedup.get(rec["ip"])
-        if old is None:
-            old = dict(rec)
-            old["sources"] = [rec["source"]] if rec.get("source") else []
-            dedup[rec["ip"]] = old
-            continue
-        sources = list(old.get("sources") or ([old.get("source")] if old.get("source") else []))
-        if rec.get("source") and rec["source"] not in sources:
-            sources.append(rec["source"])
-        old["sources"] = sources
-        old["source"] = "|".join(sources)
-        for key in ("state", "dev", "lastReachable", "validUntil", "validLifetimeSec", "preferredLifetimeSec"):
-            if not clean_saved_value(old.get(key)) and clean_saved_value(rec.get(key)):
-                old[key] = rec[key]
-        for key in ("lastSeen", "lastReachable"):
-            if parse_time_safe(rec.get(key)) and (not parse_time_safe(old.get(key)) or parse_time_safe(rec[key]) > parse_time_safe(old[key])):
-                old[key] = rec[key]
-        if parse_time_safe(rec.get("firstSeen")) and (not parse_time_safe(old.get("firstSeen")) or parse_time_safe(rec["firstSeen"]) < parse_time_safe(old["firstSeen"])):
-            old["firstSeen"] = rec["firstSeen"]
-        old["currentPrefix"] = bool(old.get("currentPrefix") or rec.get("currentPrefix"))
-        old["historical"] = bool(old.get("historical") and rec.get("historical"))
-        old["temporary"] = bool(old.get("temporary") or rec.get("temporary"))
-        old["primary"] = bool(old.get("primary") or rec.get("primary"))
+        dedup[rec["ip"]] = rec
     return list(dedup.values())[:24]
 
 
@@ -2120,7 +2103,11 @@ def parse_ipv6_neighbors(payload: Any) -> List[Dict[str, Any]]:
             dedup[key] = n
     return list(dedup.values())
 
-def attach_hub_local_ipv6_to_nas_devices(devices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def attach_hub_local_ipv6_to_nas_devices(
+    devices: List[Dict[str, Any]],
+    state: Optional[Dict[str, Any]] = None,
+    archive: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
     """Attach Hub-host IPv6 as the authoritative primary on the NAS device."""
     if not devices:
         return devices
@@ -2129,9 +2116,9 @@ def attach_hub_local_ipv6_to_nas_devices(devices: List[Dict[str, Any]]) -> List[
         return devices
     nas_macs = configured_nas_macs()
     local_lan_ipv4 = get_local_lan_ipv4()
-    state = load_json(STATE_FILE, {})
+    state = state if isinstance(state, dict) else load_json(STATE_FILE, {})
     current_prefixes = normalize_ipv6_prefixes((state.get("router") or {}).get("lanIpv6Prefixes") or [])
-    archive = load_device_archive()
+    archive = archive if archive is not None else load_device_archive()
 
     for dev in devices:
         mac = norm_mac(dev.get("mac"))
@@ -2166,305 +2153,57 @@ def attach_hub_local_ipv6_to_nas_devices(devices: List[Dict[str, Any]]) -> List[
     return devices
 
 
-def _first_present(item: Dict[str, Any], *keys: str) -> Any:
-    for key in keys:
-        if key in item and item[key] not in (None, "", []):
-            return item[key]
-    return None
-
-
-def _ipv6_source_values(item: Dict[str, Any]) -> List[Any]:
-    """Union all firmware spellings; primary is only one candidate source."""
-    values: List[Any] = []
-    for key in ("ipv6", "ipv6List", "userIpv6", "userIPv6", "addresses", "ipv6Address", "globalIpv6"):
-        value = item.get(key)
-        if isinstance(value, list):
-            values.extend(value)
-        elif isinstance(value, dict):
-            values.extend(value.values())
-        elif value:
-            values.append(value)
-    return values
-
-
-def _merge_device_ipv6_records(dev: Dict[str, Any], old: Dict[str, Any], prefixes: List[str]) -> None:
-    candidates: List[Any] = []
-    for item in (old, dev):
-        if not isinstance(item, dict):
-            continue
-        raw = item.get("ipv6Records") or item.get("ipv6_records")
-        if isinstance(raw, dict):
-            candidates.extend(raw.values())
-        elif isinstance(raw, list):
-            candidates.extend(raw)
-        candidates.extend(_ipv6_source_values(item))
-    records = normalize_ipv6_records(candidates, prefixes)
-    current_ips = set()
-    for value in _ipv6_source_values(dev):
-        for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, dict):
-                current_ips.update(normalize_ipv6_list([_first_present(item, "ip", "address", "addr", "value")]))
-            else:
-                current_ips.update(normalize_ipv6_list([item]))
-    for item in dev.get("ipv6Records") or []:
-        if isinstance(item, dict):
-            current_ips.update(normalize_ipv6_list([_first_present(item, "ip", "address", "addr", "value")]))
-    for rec in records:
-        if rec.get("ip") not in current_ips:
-            rec["historical"] = True
-    by_ip = {r["ip"]: r for r in records}
-    # A live NDP observation must not inherit an older FAILED state merely
-    # because it came from a sparse firmware field first.
-    for source in _ipv6_source_values(dev):
-        source_items = source if isinstance(source, list) else [source]
-        for value in source_items:
-            if not isinstance(value, dict):
-                continue
-            ip = _first_present(value, "ip", "address", "addr", "value")
-            for candidate in normalize_ipv6_list([ip]):
-                rec = by_ip.get(candidate)
-                if rec and not clean_saved_value(value.get("state") or value.get("ndState")):
-                    rec["state"] = ""
-    merged = normalize_ipv6_records(list(by_ip.values()), prefixes)
-    dev["ipv6Records"] = merged
-    current = current_ipv6_records(merged)
-    best = pick_primary_ipv6(current)
-    ordered = [best] + [r["ip"] for r in sorted(current, key=score_ipv6_record, reverse=True) if r.get("ip") != best]
-    dev["ipv6List"] = normalize_ipv6_list(ordered)
-    for record in merged:
-        record["primary"] = bool(best and record.get("ip") == best)
-    for key in ("ipv6", "ipv6Address", "globalIpv6"):
-        dev[key] = best
-
-
-def _normalize_rate(value: Any) -> str:
-    text = clean_saved_value(value)
-    if not text:
-        return ""
-    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*[Mm]?\s*", text)
-    if not match or float(match.group(1)) <= 0:
-        return ""
-    number = match.group(1)
-    return f"{number}M" if "M" in text.upper() else text
-
-
-def _normalize_rssi(value: Any) -> str:
-    text = clean_saved_value(value)
-    if not text:
-        return ""
-    match = re.search(r"-\d+(?:\.\d+)?", text)
-    return match.group(0) if match else ""
-
-
-def _wireless_evidence(item: Dict[str, Any]) -> bool:
-    associated = item.get("wirelessAssociated")
-    if isinstance(associated, bool) and associated:
-        return True
-    if clean_saved_value(associated).strip().lower() in {"1", "true", "yes", "associated"}:
-        return True
-    if clean_saved_value(item.get("ssid") or item.get("lastSsid")):
-        return True
-    if _normalize_rssi(item.get("rssi") or item.get("lastRssi")):
-        return True
-    for key in ("connectType", "connectionType", "accessType"):
-        value = clean_saved_value(item.get(key)).strip().lower()
-        if value in {"wireless", "wifi", "wi-fi", "wlan", "sta", "无线", "无线连接"}:
-            return True
-    return False
-
-
-def _wire_evidence(item: Dict[str, Any]) -> bool:
-    return any(
-        clean_saved_value(item.get(key)).strip().lower() in {"wire", "wired", "ethernet", "lan", "有线", "有线连接"}
-        for key in ("connectType", "connectionType", "accessType", "portType")
-    )
-
-
-def _firmware_presence(item: Dict[str, Any]) -> str:
-    state_value = _first_present(item, "onlineState", "online_state", "presenceState", "status", "onlineStatus", "state")
-    if isinstance(state_value, bool):
-        return "online" if state_value else "offline"
-    state = clean_saved_value(state_value).strip().upper().replace("-", "_").replace(" ", "_")
-    if state in {"ONLINE_UNCONFIRM", "ONLINE_UNCONFIRMED", "UNCONFIRMED", "UNKNOWN", "SLEEPING", "SLEEP", "2", "0"}:
-        return "unknown"
-    if state in {"ONLINE", "CONNECTED", "ASSOCIATED", "UP", "REACHABLE", "ACTIVE", "1"}:
-        return "online"
-    if state in {"OFFLINE", "DISCONNECTED", "DOWN", "LEFT", "INACTIVE", "3", "4", "DELETE", "DELETED"}:
-        return "offline"
-    online = item.get("online")
-    if isinstance(online, bool):
-        return "online" if online else "offline"
-    if isinstance(online, (int, float)) and online in (0, 1):
-        return "online" if online == 1 else "offline"
-    if isinstance(online, str):
-        value = online.strip().lower()
-        if value in {"1", "true", "yes", "on", "online", "connected"}:
-            return "online"
-        if value in {"0", "false", "no", "off", "offline", "disconnected"}:
-            return "offline"
-    return ""
-
-
-def _collection_coverage(payload: Dict[str, Any]) -> Tuple[str, str]:
-    collection = payload.get("terminalCollection") or payload.get("terminal_collection") or {}
-    coverage = clean_saved_value(collection.get("coverage")).lower() if isinstance(collection, dict) else ""
-    return (coverage if coverage in {"complete", "partial", "failed"} else "partial",
-            clean_saved_value(collection.get("observedAt")) if isinstance(collection, dict) else "")
-
-
 def parse_ruijie_devices(payload: Any) -> Tuple[List[Dict[str, Any]], int]:
     if isinstance(payload, str):
         payload = json.loads(payload)
-    if not isinstance(payload, dict):
-        payload = {}
-    if not any(key in payload for key in ("list", "user_list", "userList")) and isinstance(payload.get("data"), dict):
-        nested = dict(payload["data"])
-        for key in ("terminalCollection", "terminal_collection", "total"):
-            if key in payload and key not in nested:
-                nested[key] = payload[key]
-        payload = nested
-    raw_list = payload.get("list") or payload.get("user_list") or payload.get("userList") or []
-    if isinstance(raw_list, dict):
-        raw_list = list(raw_list.values())
-    if not isinstance(raw_list, list):
-        raw_list = []
-    collection = payload.get("terminalCollection") or payload.get("terminal_collection") or {}
-    evidence = collection.get("evidence") if isinstance(collection, dict) else {}
-    if not isinstance(evidence, dict):
-        evidence = {}
-    beta_schema_fields = ("ipv6List", "addresses", "devModel", "onlineDuration", "offlinetime", "switchPort", "port")
-    strict_firmware_presence = (
-        isinstance(collection, dict) and collection.get("strictFirmwarePresence") is True
-    ) or any(
-        isinstance(item, dict)
-        and bool(_firmware_presence(item))
-        and any(key in item and item.get(key) is not None for key in beta_schema_fields)
-        for item in raw_list
-    )
-    evidence_by_mac: Dict[str, Dict[str, Any]] = {}
-    for source in ("wirelessStations", "fdb", "neighbors", "events"):
-        rows = evidence.get(source) or []
-        if not isinstance(rows, list):
-            continue
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            mac = norm_mac(row.get("mac") or row.get("devMac") or row.get("macAddr"))
-            if mac:
-                evidence_by_mac.setdefault(mac, {})[source] = row
-    archive = load_device_archive()
-    coverage, observed_at = _collection_coverage(payload)
+    raw_list = payload.get("list", []) if isinstance(payload, dict) else []
     devices: List[Dict[str, Any]] = []
     for item in raw_list:
         if not isinstance(item, dict):
             continue
-        mac = norm_mac(item.get("mac") or item.get("devMac") or item.get("macAddr"))
+        mac = norm_mac(item.get("mac"))
         if not mac:
             continue
-        old = archive.get(mac, {})
         traffic = normalize_device_traffic(item)
         today_online_sec = today_online_seconds_from_item(item)
-        firmware_state = _firmware_presence(item)
-        ev = evidence_by_mac.get(mac, {})
-        source_status = collection.get("sources") if isinstance(collection, dict) else {}
-        supplemental_available = any(key in ev for key in ("wirelessStations", "fdb", "neighbors")) or (
-            isinstance(source_status, dict)
-            and any(source_status.get(name) == "ok" for name in ("wireless", "fdb", "neighbors"))
-        )
-        station = ev.get("wirelessStations") if isinstance(ev.get("wirelessStations"), dict) else {}
-        fdb_row = ev.get("fdb") if isinstance(ev.get("fdb"), dict) else {}
-        neighbor = ev.get("neighbors") if isinstance(ev.get("neighbors"), dict) else {}
-        wireless_hint = _wireless_evidence(item)
-        wired_hint = _wire_evidence(item)
-        wireless_positive = bool(station) and station.get("associated") is not False
-        wired_positive = bool(fdb_row) and clean_saved_value(fdb_row.get("local")).lower() != "yes"
-        neighbor_state = clean_saved_value(neighbor.get("state")).upper()
-        neighbor_positive = bool(neighbor) and neighbor_state == "REACHABLE"
-        strong_positive = wireless_positive or wired_positive or neighbor_positive
-        positive_evidence = strong_positive
-        if strong_positive:
-            state = "online"
-        elif firmware_state == "offline":
-            state = "offline"
-        elif firmware_state == "unknown":
-            state = "unknown"
-        elif firmware_state == "online":
-            state = "unknown" if strict_firmware_presence and supplemental_available else "online"
-        else:
-            # Old and official firmware do not expose a presence enum; rows in
-            # their user_list retain the historical online semantics.
-            state = "online"
-        online: Optional[bool] = True if state == "online" else False if state == "offline" else None
-        connect_type = "wireless" if wireless_positive else "wire" if wired_positive else ""
-        # A known offline record may fall back to radio history, but its beta
-        # firmware wired fallback is not a reliable connection-type signal.
-        if not connect_type and wireless_hint:
-            connect_type = "wireless"
-        elif not connect_type and wired_hint and not firmware_state:
-            connect_type = "wire"
-        archived_type = clean_saved_value(old.get("connectType"))
-        archived_type = archived_type if archived_type in {"wire", "wired", "wireless", "wifi"} else ""
-        archived_is_confirmed = old.get("connectTypeHistorical") is False
-        # Beta firmware can report a stale wired fallback after Wi-Fi devices
-        # disconnect. Do not perpetuate an unverified archived wire value.
-        if not connect_type and archived_type:
-            if not (firmware_state and archived_type in {"wire", "wired"} and not archived_is_confirmed):
-                connect_type = archived_type
-        current_ip = (item.get("userIp") or item.get("ip") or neighbor.get("ip") or station.get("ip")) if state == "online" else ""
-        last_ip = current_ip or clean_saved_value(old.get("ip") or old.get("lastIp")) or clean_saved_value(item.get("userIp") or item.get("ip"))
-        ssid = (item.get("ssid") or station.get("ssid")) if state == "online" and wireless_positive else ""
-        rssi = _normalize_rssi(item.get("rssi") or station.get("rssi")) if state == "online" and wireless_positive else ""
-        rxrate = _normalize_rate(item.get("rxrate") or item.get("rate") or station.get("rxrate")) if state == "online" and wireless_positive else ""
-        online_since = item.get("onlineSince") or item.get("onlinetime") or item.get("onlineTime") or item.get("startTime") or ""
-        if state == "online" and old.get("online") is True and clean_saved_value(old.get("onlineSince")):
-            online_since = old.get("onlineSince")
-        elif not online_since:
-            online_since = clean_saved_value(old.get("onlineSince"))
-        active_time = to_int(_first_present(item, "activeTime", "onlineDuration", "onlineDurationSec"), 0)
-        duration_text = duration_between(online_since, now_str()) if state == "online" and online_since else ""
-        ipv6_records: List[Any] = []
-        for source in _ipv6_source_values(item):
-            ipv6_records.extend(source if isinstance(source, list) else [source])
-        neighbor_ip = clean_saved_value(neighbor.get("ip"))
-        if neighbor_ip and normalize_ipv6_list([neighbor_ip]):
-            ipv6_records.append({"ip": neighbor_ip, "state": neighbor.get("state"), "dev": neighbor.get("dev"), "source": "router_neighbor"})
         device = {
-            "name": prefer_name(item), "mac": mac, "online": online, "onlineState": state,
-            "presenceSource": "capability_evidence" if positive_evidence else "firmware_unconfirmed" if firmware_state and strict_firmware_presence and supplemental_available else "firmware_state" if firmware_state else "legacy_user_list",
-            "coverage": coverage, "observedAt": observed_at or now_str(),
-            "ip": current_ip, "lastIp": last_ip,
-            "ipv6Records": ipv6_records,
-            "connectType": connect_type,
-            "connectTypeHistorical": not (wireless_positive or wired_positive),
-            "ssid": ssid, "band": (item.get("band") or station.get("band")) if state == "online" and wireless_positive else "",
-            "rssi": rssi, "rxrate": rxrate, "channel": (item.get("channel") or station.get("channel")) if state == "online" and wireless_positive else "",
-            "onlinetime": online_since, "onlineSince": online_since,
-            "offlineAt": item.get("offlineAt") or item.get("offlinetime") or item.get("offlineTime") or "",
-            "activeTimeSec": active_time, "activeTimeKind": "firmware_counter_untrusted",
-            "onlineDurationText": duration_text,
+            "name": prefer_name(item),
+            "mac": mac,
+            "online": True,
+            "ip": item.get("userIp"),
+            "ipv6List": normalize_ipv6_list(item.get("ipv6") or item.get("ipv6List") or item.get("userIpv6") or item.get("userIPv6") or []),
+            "connectType": item.get("connectType"),
+            "ssid": item.get("ssid"),
+            "band": item.get("band"),
+            "rssi": item.get("rssi"),
+            "rxrate": item.get("rxrate"),
+            "channel": item.get("channel"),
+            "onlinetime": item.get("onlinetime"),
+            "onlineSince": item.get("onlinetime"),
+            "activeTimeSec": to_int(item.get("activeTime"), 0),
+            "onlineDurationText": human_duration(item.get("activeTime")),
             "todayOnlineDurationSec": today_online_sec,
-            "todayOnlineDurationText": human_duration(today_online_sec), "todayOnlineDate": today_str(),
-            "lastSeenAt": (observed_at or now_str()) if state == "online" else clean_saved_value(old.get("lastSeenAt")),
-            "hostName": item.get("hostName"), "manufacture": item.get("manufacture"), "osType": item.get("osType"),
-            "devType": item.get("devType"), "devModel": item.get("devModel") or item.get("deviceModel") or item.get("model"),
-            "devRecommend": item.get("devRecommend"), "deviceAliasName": item.get("deviceAliasName"),
-            "firmwareState": _first_present(item, "onlineState", "online_state", "presenceState", "onlineStatus", "status", "state"),
-            "evidence": {k: v for k, v in ev.items()},
+            "todayOnlineDurationText": human_duration(today_online_sec),
+            "todayOnlineDate": today_str(),
+            "lastSeenAt": now_str(),
+            "hostName": item.get("hostName"),
+            "manufacture": item.get("manufacture"),
+            "osType": item.get("osType"),
+            "devType": item.get("devType"),
+            "devRecommend": item.get("devRecommend"),
+            "deviceAliasName": item.get("deviceAliasName"),
             "trafficText": f"↑{human_bytes(traffic.get('totalUpload'))} ↓{human_bytes(traffic.get('totalDownload'))}",
             "raw": item,
         }
-        if not online_since and online and parse_time_safe(old.get("onlineSince")):
-            device["onlineSince"] = old.get("onlineSince")
         device.update(traffic)
-        _merge_device_ipv6_records(device, old, normalize_ipv6_prefixes((load_json(STATE_FILE, {}).get("router") or {}).get("lanIpv6Prefixes") or []))
         devices.append(device)
-    total = to_int(payload.get("total"), len(devices))
+    total = to_int(payload.get("total"), len(devices)) if isinstance(payload, dict) else len(devices)
     return devices, total
 
 
 def build_watched_devices(online_devices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     watched = cfg_get("watched_devices", []) or []
-    by_mac = {norm_mac(d.get("mac")): d for d in online_devices if norm_mac(d.get("mac"))}
+    by_mac = {norm_mac(d.get("mac")): d for d in online_devices}
     result: List[Dict[str, Any]] = []
     previous_state = load_json(DEVICES_FILE, {})
     previous = previous_state.get("watched", [])
@@ -2474,71 +2213,84 @@ def build_watched_devices(online_devices: List[Dict[str, Any]]) -> List[Dict[str
 
     for w in watched:
         wmac = norm_mac(w.get("mac"))
+        # 历史归档作为底座，devices.json 当前状态作为覆盖。避免离线半小时后锐捷快照缺字段导致 APP 丢失最后 IP / 信号。
         old = merge_non_empty(archive.get(wmac, {}), previous_by_mac.get(wmac, {}))
         match = by_mac.get(wmac)
         old_online = old.get("online")
-        old_state = old.get("onlineState") or ("online" if old_online is True else "offline" if old_online is False else "unknown")
 
         if match:
             dev = dict(match)
-            state = dev.get("onlineState") or ("online" if dev.get("online") is True else "offline" if dev.get("online") is False else "unknown")
-            was_online = old_online is True or old_state == "online"
-            is_online = state == "online"
-            # Roaming, band changes and partial collection do not restart the
-            # continuous-online clock. A confirmed offline -> online transition does.
-            if is_online and was_online and clean_saved_value(old.get("onlineSince")):
-                dev["onlineSince"] = old.get("onlineSince")
-            elif is_online and not clean_saved_value(dev.get("onlineSince")):
-                dev["onlineSince"] = now
             dev.update({
-                "name": w.get("name") or dev.get("name"),
-                "onlineState": state, "online": True if is_online else False if state == "offline" else None,
-                "lastSeenAt": now if is_online else dev.get("lastSeenAt") or old.get("lastSeenAt"),
-                "offlineAt": None if is_online or state == "unknown" else dev.get("offlineAt") or now,
-                "onlineDurationText": (duration_between(dev.get("onlineSince"), now) or "") if is_online else dev.get("onlineDurationText") or old.get("onlineDurationText"),
-                "lastChangedAt": now if state != old_state else old.get("lastChangedAt") or now,
+                "name": w.get("name") or match.get("name"),
+                "online": True,
+                "lastSeenAt": now,
+                "offlineAt": None,
+                "onlineSince": match.get("onlineSince") or old.get("onlineSince") or now,
+                "onlineDurationText": match.get("onlineDurationText") or human_duration(match.get("activeTimeSec")),
+                "lastChangedAt": old.get("lastChangedAt") or now,
             })
-            dev = hydrate_device_with_archive(dev, archive)
             archive_device_snapshot(dev)
-            if is_online and not was_online:
+            if old_online is not None and old_online is False:
+                dev["lastChangedAt"] = now
                 add_event({
-                    "type": "device_online", "title": f"{dev.get('name')} 上线",
-                    "name": dev.get("name"), "mac": wmac, "oldValue": old_state, "newValue": "online",
-                    "ip": dev.get("ip"), "rssi": dev.get("rssi"), "band": dev.get("band"),
-                    "rxrate": dev.get("rxrate"), "ssid": dev.get("ssid"), "connectType": dev.get("connectType"),
-                    "onlineSince": dev.get("onlineSince"), "onlineDurationText": "0秒",
-                    "device": {k: dev.get(k) for k in ["name", "mac", "ip", "rssi", "band", "rxrate", "ssid", "connectType", "onlineSince", "hostName", "devType", "devModel"]},
-                })
-            elif state == "offline" and was_online:
-                add_event({
-                    "type": "device_offline", "title": f"{dev.get('name')} 离线",
-                    "name": dev.get("name"), "mac": wmac, "oldValue": "online", "newValue": "offline",
-                    "ip": old.get("ip") or old.get("lastIp"), "lastIp": old.get("ip") or old.get("lastIp"),
-                    "rssi": old.get("rssi"), "band": old.get("band"), "rxrate": old.get("rxrate"),
-                    "ssid": old.get("ssid"), "connectType": dev.get("connectType"),
-                    "onlineSince": old.get("onlineSince"), "offlineAt": dev.get("offlineAt"),
-                    "onlineDurationText": duration_between(old.get("onlineSince"), dev.get("offlineAt")),
-                    "device": {k: old.get(k) for k in ["name", "mac", "ip", "rssi", "band", "rxrate", "ssid", "connectType", "onlineSince", "hostName", "devType", "devModel"]},
+                    "type": "device_online",
+                    "title": f"{dev.get('name')} 上线",
+                    "name": dev.get("name"),
+                    "mac": wmac,
+                    "oldValue": "offline",
+                    "newValue": "online",
+                    "ip": dev.get("ip"),
+                    "rssi": dev.get("rssi"),
+                    "band": dev.get("band"),
+                    "rxrate": dev.get("rxrate"),
+                    "ssid": dev.get("ssid"),
+                    "connectType": dev.get("connectType"),
+                    "onlineSince": dev.get("onlineSince"),
+                    "onlineDurationText": "0分",
+                    "device": {k: dev.get(k) for k in ["name", "mac", "ip", "rssi", "band", "rxrate", "ssid", "connectType", "onlineSince", "hostName", "devType"]},
                 })
         else:
-            # Absence is not an offline event: associations expire, clients sleep
-            # and roam, and switches/Mesh may hide terminals from this router.
-            state = old_state if old_state in {"online", "offline"} else "unknown"
+            was_online = bool(old.get("online")) if old_online is not None else False
+            offline_at = now if was_online else old.get("offlineAt")
             dev = {
-                "name": w.get("name") or old.get("name") or wmac, "mac": wmac,
-                "online": True if state == "online" else False if state == "offline" else None,
-                "onlineState": state, "ip": None, "lastIp": old.get("ip") or old.get("lastIp"),
-                "ssid": old.get("ssid"), "band": old.get("band"), "rssi": old.get("rssi"), "rxrate": old.get("rxrate"),
-                "onlineSince": old.get("onlineSince"), "onlineDurationText": old.get("onlineDurationText"),
-                "lastSeenAt": old.get("lastSeenAt"), "offlineAt": old.get("offlineAt"),
-                "lastChangedAt": old.get("lastChangedAt") or now,
+                "name": w.get("name") or old.get("name") or wmac,
+                "mac": wmac,
+                "online": False,
+                "ip": None,
+                "lastIp": old.get("ip") or old.get("lastIp"),
+                "ssid": old.get("ssid"),
+                "band": old.get("band"),
+                "rssi": old.get("rssi"),
+                "rxrate": old.get("rxrate"),
+                "onlineSince": old.get("onlineSince"),
+                "onlineDurationText": old.get("onlineDurationText"),
+                "lastSeenAt": old.get("lastSeenAt"),
+                "offlineAt": offline_at,
+                "lastChangedAt": now if was_online else old.get("lastChangedAt") or now,
             }
             dev = hydrate_device_with_archive(dev, archive)
-            if state == "online":
-                # Unknown observation, not a fake offline snapshot.
-                dev["online"] = None
-                dev["onlineState"] = "unknown"
             archive_device_snapshot(dev)
+            if was_online:
+                duration_text = duration_between(old.get("onlineSince"), offline_at) or old.get("onlineDurationText") or ""
+                add_event({
+                    "type": "device_offline",
+                    "title": f"{dev.get('name')} 离线",
+                    "name": dev.get("name"),
+                    "mac": wmac,
+                    "oldValue": "online",
+                    "newValue": "offline",
+                    "ip": old.get("ip") or old.get("lastIp"),
+                    "lastIp": old.get("ip") or old.get("lastIp"),
+                    "rssi": old.get("rssi"),
+                    "band": old.get("band"),
+                    "rxrate": old.get("rxrate"),
+                    "ssid": old.get("ssid"),
+                    "connectType": old.get("connectType"),
+                    "onlineSince": old.get("onlineSince"),
+                    "offlineAt": offline_at,
+                    "onlineDurationText": duration_text,
+                    "device": {k: old.get(k) for k in ["name", "mac", "ip", "rssi", "band", "rxrate", "ssid", "connectType", "onlineSince", "hostName", "devType"]},
+                })
         result.append(dev)
     return result
 
@@ -2584,8 +2336,6 @@ def device_snapshot_from_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         "lastSeenAt": str(payload.get("lastSeenAt") or now),
         "hostName": str(payload.get("hostName") or ""),
         "devType": str(payload.get("devType") or ""),
-        "devModel": str(payload.get("devModel") or payload.get("deviceModel") or payload.get("model") or ""),
-        "onlineState": str(payload.get("onlineState") or payload.get("presenceState") or ""),
         "raw": payload,
     }
     snapshot.update(normalize_device_traffic(payload))
@@ -2916,6 +2666,11 @@ def configuration_report() -> Dict[str, Any]:
     }
 
 
+HEALTH_DATABASE_STATUS = STORE.status()
+HEALTH_CONFIGURATION_STATUS = configuration_report()
+HEALTH_CHECKED_AT = now_str()
+
+
 def status_document() -> Dict[str, Any]:
     state = load_json(STATE_FILE, {})
     state["hub"] = {
@@ -2971,15 +2726,9 @@ def build_sync_snapshot() -> Dict[str, Any]:
         if isinstance(state.get("hub"), dict):
             state["hub"]["updatedAt"] = state.get("updatedAt") or devices_state.get("updatedAt")
         archive = load_device_archive()
-        current_rows = devices_state.get("all") if isinstance(devices_state.get("all"), list) else devices_state.get("online", [])
-        if isinstance(devices_state.get("all"), list):
-            current_rows = [
-                d for d in current_rows
-                if isinstance(d, dict) and (d.get("online") is True or d.get("onlineState") == "unknown")
-            ]
-        online = [hydrate_device_with_archive(d, archive) for d in (current_rows or [])]
-        watched = [hydrate_device_with_archive(d, archive) for d in (devices_state.get("watched", []) or [])]
-        offline = archived_offline_devices(online, archive)
+        online = [hydrate_device_with_archive(d, archive, state=state) for d in (devices_state.get("online", []) or [])]
+        watched = [hydrate_device_with_archive(d, archive, state=state) for d in (devices_state.get("watched", []) or [])]
+        offline = archived_offline_devices(online, archive, state=state)
         events = [e for e in load_json(EVENTS_FILE, []) if not e.get("deleted")]
         after = STORE.revision_info()["revision"]
         if before == after:
@@ -3950,7 +3699,7 @@ def _official_account_global_response(router: str, details: Dict[str, Any]) -> D
         sync_state = "unauthorized"
     elif authorized and matched:
         sync_state = "synced"
-    elif code in {"official_connection_pending", "official_unavailable", "official_router_identity_unknown"}:
+    elif code in {"official_connection_pending", "official_unavailable"}:
         sync_state = "checking"
     elif code or authorized:
         sync_state = "failed"
@@ -3978,10 +3727,10 @@ def _official_account_global_response(router: str, details: Dict[str, Any]) -> D
         "ok": bool(details.get("ok", True)),
         "account": str(details.get("account") or ""),
         "authorized": authorized,
-        "state": "authorized" if matched else "checking" if sync_state == "checking" else "partial" if authorized else "unauthorized",
+        "state": "authorized" if matched else "partial" if authorized else "checking" if sync_state == "checking" else "unauthorized",
         "projectCount": 1 if matched else 0,
         "matchedRouterCount": 1 if matched else 0,
-        "hubAuthorization": "synced" if matched else "offline" if code == "official_router_identity_unknown" else "partial" if authorized else "failed" if sync_state == "failed" else "offline" if not serial else "unauthorized",
+        "hubAuthorization": "synced" if matched else "partial" if authorized else "failed" if sync_state == "failed" else "offline" if not serial else "unauthorized",
         "routers": [row],
     }
     expiry = details.get("expireTime")
@@ -4144,9 +3893,9 @@ def _child_guard_overview_payload(router: Optional[str] = None,
 
     key = _child_guard_router_key(router)
     store = _usage_aggregate_store()
-    if store is None and devices is None:
-        raise RuntimeError("儿童上网统计库暂不可用")
-    rows = devices if devices is not None else store.guard_devices(key)
+    rows = devices if devices is not None else (
+        (store.guard_devices(key) if store is not None else [])
+    )
     overview = build_guard_overview(store, router=key, devices=rows,
                                     presence=_child_guard_presence_by_mac())
     master = store.guard_master(key) if store is not None else None
@@ -4211,11 +3960,7 @@ def api_child_guard_overview():
     if not check_read_token():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     router = _child_guard_router()
-    try:
-        payload = _child_guard_overview_payload(router)
-    except RuntimeError:
-        return jsonify({"ok": False, "errorCode": "usage_store_unavailable",
-                        "error": "儿童上网统计暂不可用，请稍后重试"}), 503
+    payload = _child_guard_overview_payload(router)
     payload.update({"ok": True, "router": router})
     _child_guard_warm_plan_cache(router, payload)
     return jsonify(payload)
@@ -4291,13 +4036,9 @@ def api_child_guard_usage_report(uid: str):
     # 没有 live 回调：页面读取不参与统计，等路由器只会让用户看到迟到的数字。
     store = _usage_aggregate_store()
     router_key_name = child_guard_router_alias(router) or "router"
-    try:
-        payload = compose_device_report(
-            store, macs, date, router=router_key_name, range_days=days,
-        )
-    except RuntimeError:
-        return jsonify({"ok": False, "errorCode": "usage_store_unavailable",
-                        "error": "儿童上网统计暂不可用，请稍后重试"}), 503
+    payload = compose_device_report(
+        store, macs, date, router=router_key_name, range_days=days,
+    )
     # 每日时长限额（0 = 没配）。App 只在大于 0 时把它当分母，否则用 8 小时参考值。
     limit_minutes = 0
     if store is not None:
@@ -5142,8 +4883,8 @@ def api_hub_reachability():
 @app.route("/health", methods=["GET"])
 def health():
     try:
-        database = STORE.status()
-        config_check = configuration_report()
+        database = dict(HEALTH_DATABASE_STATUS)
+        config_check = dict(HEALTH_CONFIGURATION_STATUS)
         ok = bool(database.get("ok")) and bool(config_check.get("ok"))
         database.pop("path", None)
         return jsonify({
@@ -5154,6 +4895,8 @@ def health():
             "database": database,
             "configuration": config_check,
             "mqtt": MQTT_PUBLISHER.status(),
+            "statusMode": "process_liveness",
+            "checkedAt": HEALTH_CHECKED_AT,
             "time": now_str(),
         }), (200 if ok else 503)
     except Exception as exc:
@@ -5271,21 +5014,20 @@ def hook_lucky():
         "time": now_str(),
     })
 
-@app.route("/hook/ruijie/devices", methods=["POST"])
-def hook_ruijie_devices():
-    if not check_hook_token():
-        return jsonify({"ok": False, "error": "bad hook token"}), 401
+def _hook_ruijie_devices_locked():
     raw = request.get_data(as_text=True)
     try:
         payload = json.loads(raw)
         online, total = parse_ruijie_devices(payload)
         online = update_daily_online_durations(online)
-        merge_ipv6_neighbors_to_archive(parse_ipv6_neighbors(payload))
         archive = load_device_archive()
         online = [hydrate_device_with_archive(dev, archive) for dev in online]
         online = attach_hub_local_ipv6_to_nas_devices(online)
-        for dev in online:
-            archive_device_snapshot(dev)
+        state = load_json(STATE_FILE, {})
+        if time.time() - to_int(state.get("deviceArchiveUpdatedAt")) >= DEVICE_ARCHIVE_WRITE_INTERVAL_SEC:
+            merge_ipv6_neighbors_to_archive(parse_ipv6_neighbors(payload))
+            archive_device_snapshots(online)
+            state["deviceArchiveUpdatedAt"] = int(time.time())
     except Exception as e:
         return jsonify({"ok": False, "error": f"parse failed: {e}"}), 400
 
@@ -5301,7 +5043,6 @@ def hook_ruijie_devices():
     }
     save_json(DEVICES_FILE, devices_state)
 
-    state = load_json(STATE_FILE, {})
     state.setdefault("router", {})
     state["router"].update({
         "name": primary_router_name(),
@@ -5316,6 +5057,13 @@ def hook_ruijie_devices():
 
     return jsonify({"ok": True, "message": "ruijie devices saved", "onlineDeviceCount": confirmed_online_count, "watchedCount": len(watched), "time": now_str()})
 
+
+@app.route("/hook/ruijie/devices", methods=["POST"])
+def hook_ruijie_devices():
+    if not check_hook_token():
+        return jsonify({"ok": False, "error": "bad hook token"}), 401
+    with DEVICE_INGEST_LOCK:
+        return _hook_ruijie_devices_locked()
 
 
 @app.route("/hook/ruijie/device_event", methods=["POST"])
@@ -6314,23 +6062,21 @@ def api_devices():
         return jsonify({"ok": False, "error": "unauthorized"}), 401
     devices = load_json(DEVICES_FILE, {"online": [], "watched": [], "updatedAt": None})
     view = request.args.get("view", "watched")
+    state = load_json(STATE_FILE, {})
     archive = load_device_archive()
-    online = [hydrate_device_with_archive(d, archive) for d in (devices.get("online", []) or [])]
+    online = [hydrate_device_with_archive(d, archive, state=state) for d in (devices.get("online", []) or [])]
     if view == "offline":
-        items = archived_offline_devices(online, archive)
+        items = archived_offline_devices(online, archive, state=state)
     else:
         key = view if view in ["online", "watched"] else "watched"
-        items = online if key == "online" else [hydrate_device_with_archive(d, archive) for d in (devices.get(key, []) or [])]
+        items = online if key == "online" else [hydrate_device_with_archive(d, archive, state=state) for d in (devices.get(key, []) or [])]
     # v0.7.8：online / watched 都在返回前按 MAC 合并 IPv6 邻居归档，避免 Router Agent 已上报但 APP 仍显示 --。
-    archive = load_device_archive()
     ipv6_neighbor_count = sum(1 for _, a in archive.items() if normalize_ipv6_list(a.get("ipv6List") or []))
     return jsonify({
         "ok": True,
         "updatedAt": devices.get("updatedAt"),
         "devices": items,
         "onlineDeviceCount": devices.get("onlineDeviceCount", 0),
-        "unknownDeviceCount": devices.get("unknownDeviceCount", 0),
-        "collection": devices.get("collection", {"coverage": "unknown"}),
         "ipv6Hydrated": True,
         "ipv6NeighborCount": ipv6_neighbor_count,
     })
