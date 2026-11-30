@@ -5236,27 +5236,33 @@ def _hook_ruijie_devices_locked():
     raw = request.get_data(as_text=True)
     try:
         payload = json.loads(raw)
-        online, total = parse_ruijie_devices(payload)
-        online = update_daily_online_durations(online)
+        terminals, total = parse_ruijie_devices(payload)
+        terminals = update_daily_online_durations(terminals)
         archive = load_device_archive()
-        online = [hydrate_device_with_archive(dev, archive) for dev in online]
-        online = attach_hub_local_ipv6_to_nas_devices(online)
+        terminals = [hydrate_device_with_archive(dev, archive) for dev in terminals]
+        terminals = attach_hub_local_ipv6_to_nas_devices(terminals)
         state = load_json(STATE_FILE, {})
         if time.time() - to_int(state.get("deviceArchiveUpdatedAt")) >= DEVICE_ARCHIVE_WRITE_INTERVAL_SEC:
             merge_ipv6_neighbors_to_archive(parse_ipv6_neighbors(payload))
-            archive_device_snapshots(online)
+            archive_device_snapshots(terminals)
             state["deviceArchiveUpdatedAt"] = int(time.time())
     except Exception as e:
         return jsonify({"ok": False, "error": f"parse failed: {e}"}), 400
 
-    watched = build_watched_devices(online)
-    confirmed_online_count = sum(1 for dev in online if dev.get("online") is True)
+    watched = build_watched_devices(
+        terminals, emit_events=bool(state.get("terminalPresenceNormalizedAt"))
+    )
+    counts = terminal_presence_counts(terminals)
+    confirmed_online = [dev for dev in terminals if dev.get("online")]
     devices_state = {
         "source": "ruijie_push",
         "updatedAt": now_str(),
-        "onlineDeviceCount": confirmed_online_count,
+        "onlineDeviceCount": counts["online"],
+        "offlineDeviceCount": counts["offline"],
+        "unknownDeviceCount": counts["unknown"],
         "total": total,
-        "online": online,
+        "online": confirmed_online,
+        "all": terminals,
         "watched": watched,
     }
     save_json(DEVICES_FILE, devices_state)
@@ -5265,11 +5271,14 @@ def _hook_ruijie_devices_locked():
     state["router"].update({
         "name": primary_router_name(),
         "mode": "push",
-        "onlineDeviceCount": confirmed_online_count,
+        "onlineDeviceCount": counts["online"],
+        "offlineDeviceCount": counts["offline"],
+        "unknownDeviceCount": counts["unknown"],
         "total": total,
         "devicesUpdatedAt": now_str(),
     })
     state["devices"] = watched
+    state["terminalPresenceNormalizedAt"] = now_str()
     state["updatedAt"] = now_str()
     save_json(STATE_FILE, state)
 
