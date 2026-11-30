@@ -295,54 +295,36 @@ class RouterRpcCompatibilitySync:
         raw = self.client.devices(force=force)
         raw_rows = raw.get("items", []) if isinstance(raw, dict) else []
         payload = {"list": raw_rows, "total": raw.get("total", len(raw_rows)) if isinstance(raw, dict) else len(raw_rows)}
-        online, total = self.hub.parse_ruijie_devices(payload)
-        realtime_by_mac: Dict[str, Dict[str, Any]] = {}
-        for item in raw_rows:
-            if not isinstance(item, dict):
-                continue
-            mac = self.hub.norm_mac(item.get("mac"))
-            if not mac:
-                continue
-            rate: Dict[str, Any] = {}
-            upload_bps = _device_rate_bps(item, "realtimeUpBytes", "uploadBps", "flowUp")
-            download_bps = _device_rate_bps(item, "realtimeDownBytes", "downloadBps", "flowDown")
-            if upload_bps is not None:
-                rate["uploadBps"] = upload_bps
-                rate["realtimeUpload"] = _device_rate_bytes(item, "realtimeUpBytes", "uploadBps", "flowUp")
-            if download_bps is not None:
-                rate["downloadBps"] = download_bps
-                rate["realtimeDownload"] = _device_rate_bytes(item, "realtimeDownBytes", "downloadBps", "flowDown")
-            connection_value = item.get("connectionCount") if item.get("connectionCount") is not None else item.get("flow_cnt")
-            if connection_value is not None:
-                rate["connectionCount"] = _integer(connection_value)
-            if rate:
-                rate["realtimeRateUnit"] = "bytes/s"
-            realtime_by_mac[mac] = rate
+        terminals, total = self.hub.parse_ruijie_devices(payload)
 
         state_doc = self.hub.load_json(self.hub.STATE_FILE, {})
         if not isinstance(state_doc, dict):
             state_doc = {}
         archive = self.hub.load_device_archive()
         normalized: List[Dict[str, Any]] = []
-        for device in online:
-            mac = self.hub.norm_mac(device.get("mac"))
+        for device in terminals:
             device = self.hub.hydrate_device_with_archive(device, archive, state=state_doc)
-            for key in ("uploadBps", "downloadBps", "realtimeUpload", "realtimeDownload", "realtimeRateUnit", "connectionCount"):
-                device.pop(key, None)
-            device.update(realtime_by_mac.get(mac, {}))
-            device["online"] = True
-            device["lastSeenAt"] = self.hub.now_str()
+            if device.get("online"):
+                device["lastSeenAt"] = self.hub.now_str()
             normalized.append(device)
         normalized = self.hub.attach_hub_local_ipv6_to_nas_devices(normalized, state=state_doc, archive=archive)
-        watched = self.hub.build_watched_devices(normalized, archive=archive, state=state_doc)
+        confirmed_online = [device for device in normalized if device.get("online")]
+        watched = self.hub.build_watched_devices(
+            normalized,
+            archive=archive,
+            state=state_doc,
+            emit_events=bool(state_doc.get("terminalPresenceNormalizedAt")),
+        )
         updated_at = self.hub.now_str()
         document = {
-            "online": normalized,
+            "online": confirmed_online,
+            "all": normalized,
             "watched": watched,
-            "onlineDeviceCount": total,
+            "onlineDeviceCount": len(confirmed_online),
+            "offlineDeviceCount": sum(1 for device in normalized if device.get("presenceState") == "offline"),
+            "unknownDeviceCount": sum(1 for device in normalized if device.get("presenceState") not in {"online", "offline"}),
             "updatedAt": updated_at,
             "source": "router_rpc",
-            "realtimeRateUnit": "bytes/s",
             "realtimeRateContractVersion": 2,
         }
         self._device_total = total

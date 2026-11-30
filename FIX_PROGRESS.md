@@ -9,9 +9,9 @@
 
 | 组件 | 版本 | 源码依据 |
 | --- | --- | --- |
-| LabProbeHub | 0.14.24 | NAS 当前运行容器导出的 Python 文件 |
+| LabProbeHub | 0.14.25 | 当前 P0 修复工作树；0.14.24 已热更新，0.14.25 待部署 |
 | 公共 LabRelay | 0.2.86 | BE72 当前运行 ARM64 二进制对应源码 |
-| LabProbeApp | 0.14.19 / versionCode 363 | 当前 P0 修复工作树 |
+| LabProbeApp | 0.14.20 / versionCode 364 | 当前 P0 修复工作树；0.14.19 已构建，0.14.20 待真机安装 |
 
 Hub 线上文件清单及 SHA-256 见 `docs/review/live-source-manifest-20261130.json`。
 Relay 运行二进制 SHA-256 为 `86c9b46913bf6c5ec9f9d1ee76eec5f67d693feec6da625f21ef035e1de5ea15`，与本地构建产物一致；源码修改时间早于二进制构建时间。
@@ -92,6 +92,22 @@ Relay 运行二进制 SHA-256 为 `86c9b46913bf6c5ec9f9d1ee76eec5f67d693feec6da6
 - 相同 `sampleEpochMs` 下允许新的 `connectionsEpochMs`、`slowEpochMs` 更新连接数和慢字段，不伪造 Fast 新样本。
 - IPv4/IPv6 会话未知或过期记为 `-1`，UI 显示 `--`；BE50 不支持 IPv6 时显示“不支持”。
 - 聚焦 12 项与全量 863 项单元测试通过，Debug APK 构建成功；当前 ADB 无可用设备，未完成真机 UI 验收。
+
+### 3.9 新版固件终端列表与实时字段修复（0.14.25 / App 0.14.20）
+
+- 真实 `dev_sta get -m user_list` 始终使用 `devType=all,dataType=timely`，返回全部终端；eWeb 自己按 `state` 过滤。当前固件实际为 14 台 `online`、17 台 `offline`，另有数值状态 `2` 作为未确认态。
+- Hub 新增统一终端状态边界：旧固件无状态字段时保持“列表即在线”语义；新固件按 `online/offline/unknown` 规范化，禁止设备同步、历史 ingest、关注列表和 Router Core 再次强制 `online=true`。
+- 全部/在线/离线/未确认数量分别写入设备快照和状态文档；采集失败或部分采集不再产生全网离线通知。
+- `flowUp/flowDown` 确认是 bit/s，`flow_cnt` 是连接数；在解析入口一次标准化，删除 live sync 对 raw 字段的二次恢复，避免 raw 精简后实时字段丢失。
+- APP 全量快照不再把 WSS 新速率覆盖成 HTTP 旧值；在线列表只接收确认在线行，离线与未知行进入对应列表。
+- 本地聚焦回归已通过；0.14.25 与 App 0.14.20 尚未部署/安装，真机验收未完成。
+
+### 3.10 BE72 Beta 固件升级
+
+- 固件接口返回 `13233008`，修复列表包含离线终端误在线、终端页 IPv6 补齐、升级后离线接入类型误判和首页/拓扑离线过滤。
+- 升级包已拉到本地并校验：39,894,811 字节，MD5 `a8eb31c5b1405d9d9880e142c241ac2f`，SHA-256 `312977d6583b0751fe35e628e336b07534fc2dcc02be7051b7d3623c682da594`。
+- 已按用户授权触发保留配置升级，固件返回 `code=0 / upgrade started`，进度从 104 下载到 113 写入。
+- 重启后公网 eWeb、NAS 转发与 SSH 一度超时，尚未取得升级后的版本读数，不能标记升级成功。
 
 ## 4. 现场性能取证摘要（已脱敏）
 

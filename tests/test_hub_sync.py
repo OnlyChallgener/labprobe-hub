@@ -22,6 +22,40 @@ os.environ["HUB_ADVERTISE_URL"] = "http://192.168.1.20:58443"
 import hub  # noqa: E402
 
 
+def test_new_terminal_schema_separates_online_offline_and_unknown():
+    payload = {
+        "total": 3,
+        "list": [
+            {"mac": "02:00:00:00:00:01", "state": "online", "devModel": "Phone", "flowUp": "1600", "flowDown": "1424", "flow_cnt": "4"},
+            {"mac": "02:00:00:00:00:02", "state": "offline", "devModel": "IoT", "offlinetime": "2026-11-30 10:00:00"},
+            {"mac": "02:00:00:00:00:03", "state": "2", "devModel": "Watch"},
+        ],
+    }
+
+    rows, total = hub.parse_ruijie_devices(payload)
+    counts = hub.terminal_presence_counts(rows)
+
+    assert total == 3
+    assert counts == {"total": 3, "online": 1, "offline": 1, "unknown": 1}
+    assert rows[0]["uploadBps"] == 1600
+    assert rows[0]["downloadBps"] == 1424
+    assert rows[0]["connectionCount"] == 4
+    assert rows[1]["online"] is False
+    assert rows[1]["offlineAt"] == "2026-11-30 10:00:00"
+    assert rows[2]["presenceState"] == "unknown"
+
+
+def test_legacy_terminal_rows_keep_online_list_semantics():
+    rows, total = hub.parse_ruijie_devices({
+        "total": 1,
+        "list": [{"mac": "02:00:00:00:00:01", "userIp": "192.168.5.10"}],
+    })
+
+    assert total == 1
+    assert rows[0]["online"] is True
+    assert rows[0]["presenceState"] == "online"
+
+
 def test_device_hook_throttles_large_archive_writes(monkeypatch):
     now = int(time.time())
     state = {"deviceArchiveUpdatedAt": now}

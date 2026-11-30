@@ -115,35 +115,23 @@ class RouterDeviceLiveSync:
         rows: List[Dict[str, Any]] = []
         for device in online:
             row = self.hub.hydrate_device_with_archive(device, archive, state=state_doc)
-            raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
             mac = self.hub.norm_mac(row.get("mac"))
             old = previous.get(mac, {})
             router_seconds = _as_int(row.get("todayOnlineDurationSec"))
             old_seconds = _as_int(old.get("todayOnlineDurationSec")) if old.get("todayOnlineDate") == today else 0
             observed_delta = max(0, min(30, now_epoch - previous_epoch)) if previous_epoch else 0
             observed_seconds = old_seconds + observed_delta if old else 0
-            seconds = max(router_seconds, observed_seconds)
-            for key in ("uploadBps", "downloadBps", "connectionCount"):
-                row.pop(key, None)
+            seconds = max(router_seconds, observed_seconds) if row.get("online") else router_seconds
             row.update(
                 {
-                    "online": True,
-                    "lastSeenAt": stamp,
-                    "offlineAt": None,
+                    "online": bool(row.get("online")),
+                    "lastSeenAt": stamp if row.get("online") else row.get("lastSeenAt"),
+                    "offlineAt": None if row.get("online") else row.get("offlineAt"),
                     "todayOnlineDurationSec": seconds,
                     "todayOnlineDurationText": self.hub.human_duration(seconds),
                     "todayOnlineDate": today,
                 }
             )
-            upload_value = raw.get("uploadBps") if raw.get("uploadBps") is not None else raw.get("flowUp")
-            download_value = raw.get("downloadBps") if raw.get("downloadBps") is not None else raw.get("flowDown")
-            connection_value = raw.get("connectionCount") if raw.get("connectionCount") is not None else raw.get("flow_cnt")
-            if upload_value is not None:
-                row["uploadBps"] = _as_int(upload_value)
-            if download_value is not None:
-                row["downloadBps"] = _as_int(download_value)
-            if connection_value is not None:
-                row["connectionCount"] = _as_int(connection_value)
             rows.append(row)
         rows = self.hub.attach_hub_local_ipv6_to_nas_devices(rows, state=state_doc, archive=archive)
         rows.sort(key=lambda row: self.hub.norm_mac(row.get("mac")))
@@ -165,7 +153,9 @@ class RouterDeviceLiveSync:
             "source": "hub_router_user_list_timely",
             "sampleEpochMs": now_ms,
             "updatedAt": self.hub.now_str(),
-            "onlineDeviceCount": len(rows),
+            "onlineDeviceCount": sum(1 for row in rows if row.get("online")),
+            "offlineDeviceCount": sum(1 for row in rows if row.get("presenceState") == "offline"),
+            "unknownDeviceCount": sum(1 for row in rows if row.get("presenceState") not in {"online", "offline"}),
             "total": total,
             "devices": rows,
         }

@@ -436,7 +436,15 @@ def test_full_device_snapshot_publishes_raw_rate_without_hub_smoothing():
     hub = SimpleNamespace(
         LOGGER=SimpleNamespace(info=lambda *_args: None, warning=lambda *_args: None),
         norm_mac=lambda value: str(value or "").strip().lower().replace("-", ":"),
-        parse_ruijie_devices=lambda payload: (payload["list"], payload.get("total", len(payload["list"]))),
+        parse_ruijie_devices=lambda payload: ([
+            {
+                "mac": item["mac"], "online": True, "presenceState": "online",
+                "uploadBps": item["raw"]["uploadBps"],
+                "downloadBps": item["raw"]["downloadBps"],
+                "connectionCount": item["raw"]["connectionCount"],
+            }
+            for item in payload["list"]
+        ], payload.get("total", len(payload["list"]))),
         load_device_archive=lambda: {},
         STATE_FILE="state.json",
         load_json=lambda path, default: dict(default),

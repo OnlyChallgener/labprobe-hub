@@ -148,7 +148,17 @@ def test_router_compat_snapshot_marks_byte_contract_and_prefers_bps():
     hub.DEVICES_FILE = "devices.json"
     hub.STATE_FILE = "state.json"
     hub.norm_mac = lambda value: str(value or "").strip().lower()
-    hub.parse_ruijie_devices = lambda payload: ([dict(row) for row in payload["list"]], len(payload["list"]))
+    hub.parse_ruijie_devices = lambda payload: ([
+        dict(
+            row,
+            online=True,
+            presenceState="online",
+            realtimeUpload=335,
+            realtimeDownload=1500,
+            realtimeRateUnit="bytes/s",
+        )
+        for row in payload["list"]
+    ], len(payload["list"]))
     hub.load_device_archive = lambda: {}
     hub.hydrate_device_with_archive = lambda device, archive, state=None: dict(device)
     hub.archive_device_snapshots = lambda devices: None

@@ -63,17 +63,12 @@ def _device_map(hub: Any, rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any
 
 def canonical_watched_devices(
     hub: Any,
-    online_devices: List[Dict[str, Any]],
+    terminals: List[Dict[str, Any]],
     archive: Optional[Dict[str, Dict[str, Any]]] = None,
     state: Optional[Dict[str, Any]] = None,
     previous: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Build watched cards from one canonical record per MAC.
-
-    Authority order is previous watched < durable archive < current online snapshot.
-    Watched configuration may override only the display name; it never overwrites
-    traffic, IPv6, signal, last-seen, or offline timestamps.
-    """
+    """Build watched cards from one canonical record per MAC."""
     configured = hub.cfg_get("watched_devices", []) or []
     if previous is None:
         devices_state = hub.load_json(hub.DEVICES_FILE, {})
@@ -81,7 +76,7 @@ def canonical_watched_devices(
     previous_by_mac = _device_map(hub, previous if isinstance(previous, list) else [])
     archive = archive if archive is not None else hub.load_device_archive()
     state_doc = state if isinstance(state, dict) else hub.load_json(hub.STATE_FILE, {})
-    online_by_mac = _device_map(hub, online_devices)
+    terminal_by_mac = _device_map(hub, terminals)
     result: List[Dict[str, Any]] = []
 
     for config in configured if isinstance(configured, list) else []:
@@ -91,16 +86,24 @@ def canonical_watched_devices(
         if not mac:
             continue
         row = _overlay_non_empty(hub, previous_by_mac.get(mac, {}), archive.get(mac, {}))
-        online = online_by_mac.get(mac)
-        if online is not None:
-            row = _overlay_non_empty(hub, row, online)
-            row["online"] = True
-            row["offlineAt"] = None
-            row["lastSeenAt"] = _clean(hub, online.get("lastSeenAt")) or hub.now_str()
-            if not _clean(hub, row.get("onlineSince")):
-                row["onlineSince"] = hub.now_str()
+        terminal = terminal_by_mac.get(mac)
+        if terminal is not None:
+            row = _overlay_non_empty(hub, row, terminal)
+            presence = _clean(hub, terminal.get("presenceState")) or ("online" if terminal.get("online") else "offline")
+            row["online"] = bool(terminal.get("online")) and presence == "online"
+            row["presenceState"] = presence
+            if row["online"]:
+                row["offlineAt"] = None
+                row["lastSeenAt"] = _clean(hub, terminal.get("lastSeenAt")) or hub.now_str()
+                if not _clean(hub, row.get("onlineSince")):
+                    row["onlineSince"] = hub.now_str()
+            else:
+                row["lastSeenAt"] = _clean(hub, terminal.get("lastSeenAt")) or _clean(hub, row.get("lastSeenAt"))
+                if presence == "offline":
+                    row["offlineAt"] = _clean(hub, terminal.get("offlineAt")) or _clean(hub, row.get("offlineAt"))
         else:
             row["online"] = False
+            row["presenceState"] = "offline"
             last_ip = _clean(hub, row.get("lastIp") or row.get("ip"))
             row["lastIp"] = last_ip
             row["ip"] = None

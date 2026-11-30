@@ -24,6 +24,7 @@ from Crypto.Util.Padding import pad
 from flask import Blueprint, jsonify, request
 from router_capabilities import firmware_features
 from router_core.ddns_status import merge_ddns_status
+from router_core.terminal_presence import normalize_terminal_presence, strict_terminal_schema, terminal_presence_counts
 
 HUB_ROUTER_API_VERSION = "1.0"
 DEFAULT_ROUTER_URL = "http://192.168.5.1"
@@ -745,15 +746,19 @@ class RuijieRouterClient:
             if isinstance(raw, str):
                 raw = json.loads(raw)
             rows = raw.get("list", []) if isinstance(raw, dict) else []
+            strict = strict_terminal_schema(raw)
             normalized = []
             for item in rows:
                 if not isinstance(item, dict):
                     continue
+                online, presence_state = normalize_terminal_presence(item, strict)
                 normalized_item = {
                     **item,
                     "mac": str(item.get("mac") or "").lower(),
                     "ipv4": item.get("userIp") or "",
-                    "online": True,
+                    "online": online,
+                    "presenceState": presence_state,
+                    "offlineAt": item.get("offlinetime") if not online else "",
                 }
                 upload_value = item.get("uploadBps") if item.get("uploadBps") is not None else item.get("flowUp")
                 download_value = item.get("downloadBps") if item.get("downloadBps") is not None else item.get("flowDown")
@@ -781,7 +786,8 @@ class RuijieRouterClient:
                 if connection_value is not None:
                     normalized_item["connectionCount"] = _rate_bps(connection_value)
                 normalized.append(normalized_item)
-            return {"items": normalized, "total": int(raw.get("total") or len(normalized)), "updatedAt": int(time.time())}
+            counts = terminal_presence_counts(normalized)
+            return {"items": normalized, "total": int(raw.get("total") or len(normalized)), "updatedAt": int(time.time()), **counts}
         return self.cached("devices", 3.0, load, force)
 
     def dashboard(self, force: bool = False) -> Dict[str, Any]:

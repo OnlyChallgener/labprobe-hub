@@ -36,6 +36,12 @@ from child_guard_service import (
     validate_plan_id as validate_child_guard_plan_id,
     validate_uid as validate_child_guard_uid,
 )
+from router_core.terminal_presence import (
+    normalize_terminal_presence,
+    strict_terminal_schema,
+    terminal_presence_counts,
+    terminal_rows,
+)
 
 BEIJING_TZ = ZoneInfo("Asia/Shanghai")
 APP_VERSION = "0.14.11"
@@ -1008,6 +1014,41 @@ def normalize_device_traffic(item: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def normalize_device_realtime(item: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for direction, keys, byte_keys in (
+        ("upload", ("uploadBps", "flowUp"), ("realtimeUpBytes", "realtimeUploadBytes", "realtimeUpload")),
+        ("download", ("downloadBps", "flowDown"), ("realtimeDownBytes", "realtimeDownloadBytes", "realtimeDownload")),
+    ):
+        value = first_traffic_value(item, list(keys))
+        if value in (None, ""):
+            byte_value = first_traffic_value(item, list(byte_keys))
+            if byte_value not in (None, ""):
+                try:
+                    value = float(byte_value) * 8.0
+                except (TypeError, ValueError):
+                    value = None
+        if value in (None, ""):
+            continue
+        try:
+            bps = max(0, int(float(value)))
+        except (TypeError, ValueError):
+            continue
+        out[f"{direction}Bps"] = bps
+        byte_rate = bps // 8 + (1 if bps % 8 >= 4 else 0)
+        out[f"realtime{direction.capitalize()}Bytes"] = byte_rate
+        out[f"realtime{direction.capitalize()}"] = byte_rate
+    if out:
+        out["realtimeRateUnit"] = "bytes/s"
+    connection_value = first_traffic_value(item, ["connectionCount", "flow_cnt", "flowCnt"])
+    if connection_value not in (None, ""):
+        try:
+            out["connectionCount"] = max(0, int(float(connection_value)))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 
 def human_duration(seconds: Any) -> str:
     sec = to_int(seconds, 0)
@@ -1088,10 +1129,11 @@ def update_daily_online_durations(devices: List[Dict[str, Any]], now: Optional[d
     by_mac: Dict[str, Dict[str, Any]] = {}
     for dev in devices or []:
         mac = norm_mac(dev.get("mac"))
-        if mac:
+        presence = clean_saved_value(dev.get("presenceState"))
+        if mac and dev.get("online", True) and presence not in {"offline", "unknown", "online_unconfirmed"}:
             by_mac[mac] = dev
 
-    # Close devices absent from this authoritative online snapshot.
+    # Close devices absent from this authoritative confirmed-online snapshot.
     for mac, entry in list(entries.items()):
         if not isinstance(entry, dict):
             entries[mac] = {"seconds": 0, "online": False, "lastSampleEpoch": now_epoch}
@@ -2243,20 +2285,22 @@ def attach_hub_local_ipv6_to_nas_devices(
 def parse_ruijie_devices(payload: Any) -> Tuple[List[Dict[str, Any]], int]:
     if isinstance(payload, str):
         payload = json.loads(payload)
-    raw_list = payload.get("list", []) if isinstance(payload, dict) else []
+    strict = strict_terminal_schema(payload)
+    raw_list = terminal_rows(payload)
     devices: List[Dict[str, Any]] = []
     for item in raw_list:
-        if not isinstance(item, dict):
-            continue
         mac = norm_mac(item.get("mac"))
         if not mac:
             continue
         traffic = normalize_device_traffic(item)
+        realtime = normalize_device_realtime(item)
         today_online_sec = today_online_seconds_from_item(item)
+        online, presence_state = normalize_terminal_presence(item, strict)
         device = {
             "name": prefer_name(item),
             "mac": mac,
-            "online": True,
+            "online": online,
+            "presenceState": presence_state,
             "ip": item.get("userIp"),
             "ipv6List": normalize_ipv6_list(item.get("ipv6") or item.get("ipv6List") or item.get("userIpv6") or item.get("userIPv6") or []),
             "connectType": item.get("connectType"),
@@ -2266,13 +2310,14 @@ def parse_ruijie_devices(payload: Any) -> Tuple[List[Dict[str, Any]], int]:
             "rxrate": item.get("rxrate"),
             "channel": item.get("channel"),
             "onlinetime": item.get("onlinetime"),
-            "onlineSince": item.get("onlinetime"),
+            "onlineSince": item.get("onlinetime") if online else "",
+            "offlineAt": item.get("offlinetime") if not online else "",
             "activeTimeSec": to_int(item.get("activeTime"), 0),
             "onlineDurationText": human_duration(item.get("activeTime")),
             "todayOnlineDurationSec": today_online_sec,
             "todayOnlineDurationText": human_duration(today_online_sec),
             "todayOnlineDate": today_str(),
-            "lastSeenAt": now_str(),
+            "lastSeenAt": item.get("offlinetime") if not online else now_str(),
             "hostName": item.get("hostName"),
             "manufacture": item.get("manufacture"),
             "osType": item.get("osType"),
@@ -2283,14 +2328,15 @@ def parse_ruijie_devices(payload: Any) -> Tuple[List[Dict[str, Any]], int]:
             "raw": item,
         }
         device.update(traffic)
+        device.update(realtime)
         devices.append(device)
     total = to_int(payload.get("total"), len(devices)) if isinstance(payload, dict) else len(devices)
     return devices, total
 
 
-def build_watched_devices(online_devices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def build_watched_devices(terminals: List[Dict[str, Any]], *, emit_events: bool = True) -> List[Dict[str, Any]]:
     watched = cfg_get("watched_devices", []) or []
-    by_mac = {norm_mac(d.get("mac")): d for d in online_devices}
+    by_mac = {norm_mac(d.get("mac")): d for d in terminals}
     result: List[Dict[str, Any]] = []
     previous_state = load_json(DEVICES_FILE, {})
     previous = previous_state.get("watched", [])
@@ -2300,25 +2346,30 @@ def build_watched_devices(online_devices: List[Dict[str, Any]]) -> List[Dict[str
 
     for w in watched:
         wmac = norm_mac(w.get("mac"))
-        # 历史归档作为底座，devices.json 当前状态作为覆盖。避免离线半小时后锐捷快照缺字段导致 APP 丢失最后 IP / 信号。
         old = merge_non_empty(archive.get(wmac, {}), previous_by_mac.get(wmac, {}))
         match = by_mac.get(wmac)
-        old_online = old.get("online")
+        old_online = bool(old.get("online"))
 
         if match:
             dev = dict(match)
-            dev.update({
-                "name": w.get("name") or match.get("name"),
-                "online": True,
-                "lastSeenAt": now,
-                "offlineAt": None,
-                "onlineSince": match.get("onlineSince") or old.get("onlineSince") or now,
-                "onlineDurationText": match.get("onlineDurationText") or human_duration(match.get("activeTimeSec")),
-                "lastChangedAt": old.get("lastChangedAt") or now,
-            })
+            dev["name"] = w.get("name") or match.get("name")
+            presence = clean_saved_value(match.get("presenceState")) or ("online" if match.get("online") else "offline")
+            dev["presenceState"] = presence
+            if match.get("online"):
+                dev.update({
+                    "lastSeenAt": now,
+                    "offlineAt": None,
+                    "onlineSince": match.get("onlineSince") or old.get("onlineSince") or now,
+                    "onlineDurationText": match.get("onlineDurationText") or human_duration(match.get("activeTimeSec")),
+                    "lastChangedAt": old.get("lastChangedAt") or now,
+                })
+            else:
+                dev["lastSeenAt"] = match.get("lastSeenAt") or old.get("lastSeenAt")
+                if presence == "offline":
+                    dev["offlineAt"] = match.get("offlineAt") or old.get("offlineAt") or (now if old_online else "")
+                dev["lastChangedAt"] = now if old_online else old.get("lastChangedAt") or now
             archive_device_snapshot(dev)
-            if old_online is not None and old_online is False:
-                dev["lastChangedAt"] = now
+            if emit_events and match.get("online") and not old_online:
                 add_event({
                     "type": "device_online",
                     "title": f"{dev.get('name')} 上线",
@@ -2336,13 +2387,34 @@ def build_watched_devices(online_devices: List[Dict[str, Any]]) -> List[Dict[str
                     "onlineDurationText": "0分",
                     "device": {k: dev.get(k) for k in ["name", "mac", "ip", "rssi", "band", "rxrate", "ssid", "connectType", "onlineSince", "hostName", "devType"]},
                 })
+            elif emit_events and presence == "offline" and old_online:
+                offline_at = dev.get("offlineAt") or now
+                add_event({
+                    "type": "device_offline",
+                    "title": f"{dev.get('name')} 离线",
+                    "name": dev.get("name"),
+                    "mac": wmac,
+                    "oldValue": "online",
+                    "newValue": "offline",
+                    "ip": old.get("ip") or old.get("lastIp"),
+                    "lastIp": old.get("ip") or old.get("lastIp"),
+                    "rssi": old.get("rssi"),
+                    "band": old.get("band"),
+                    "rxrate": old.get("rxrate"),
+                    "ssid": old.get("ssid"),
+                    "connectType": old.get("connectType"),
+                    "onlineSince": old.get("onlineSince"),
+                    "offlineAt": offline_at,
+                    "onlineDurationText": duration_between(old.get("onlineSince"), offline_at) or old.get("onlineDurationText") or "",
+                    "device": {k: old.get(k) for k in ["name", "mac", "ip", "rssi", "band", "rxrate", "ssid", "connectType", "onlineSince", "hostName", "devType"]},
+                })
         else:
-            was_online = bool(old.get("online")) if old_online is not None else False
-            offline_at = now if was_online else old.get("offlineAt")
+            offline_at = now if old_online else old.get("offlineAt")
             dev = {
                 "name": w.get("name") or old.get("name") or wmac,
                 "mac": wmac,
                 "online": False,
+                "presenceState": "offline",
                 "ip": None,
                 "lastIp": old.get("ip") or old.get("lastIp"),
                 "ssid": old.get("ssid"),
@@ -2353,11 +2425,11 @@ def build_watched_devices(online_devices: List[Dict[str, Any]]) -> List[Dict[str
                 "onlineDurationText": old.get("onlineDurationText"),
                 "lastSeenAt": old.get("lastSeenAt"),
                 "offlineAt": offline_at,
-                "lastChangedAt": now if was_online else old.get("lastChangedAt") or now,
+                "lastChangedAt": now if old_online else old.get("lastChangedAt") or now,
             }
             dev = hydrate_device_with_archive(dev, archive)
             archive_device_snapshot(dev)
-            if was_online:
+            if emit_events and old_online:
                 duration_text = duration_between(old.get("onlineSince"), offline_at) or old.get("onlineDurationText") or ""
                 add_event({
                     "type": "device_offline",

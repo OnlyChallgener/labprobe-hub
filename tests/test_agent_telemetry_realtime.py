@@ -64,6 +64,20 @@ def test_flatten_drops_unknown_instead_of_inventing_zero():
     assert sample["ipv4Connections"] == 0
 
 
+def test_device_snapshot_is_available_for_http_cold_start():
+    engine = RouterRealtimeEngine()
+    engine.accept_devices_snapshot({
+        "sampleEpochMs": 1_000,
+        "fullSnapshot": True,
+        "devices": [{"mac": "aa:bb:cc:dd:ee:ff", "online": True, "uploadBps": 100}],
+    })
+
+    payload = engine.devices_payload()
+
+    assert payload["sampleEpochMs"] == 1_000
+    assert payload["devices"][0]["uploadBps"] == 100
+
+
 def test_agent_telemetry_produces_the_first_router_frame_when_eweb_is_absent():
     engine = RouterRealtimeEngine()
     frames = _collect(engine)

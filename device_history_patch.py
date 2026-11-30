@@ -222,33 +222,42 @@ class DurableDeviceHistory:
         with self.lock:
             now = datetime.now()
             stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+            collection = payload.get("terminalCollection") if isinstance(payload, dict) else {}
+            coverage = str(collection.get("coverage") or "") if isinstance(collection, dict) else ""
             try:
                 if prepared_online is None:
-                    online, total = self.hub.parse_ruijie_devices(payload)
-                    online = self.hub.update_daily_online_durations(online, now)
+                    terminals, total = self.hub.parse_ruijie_devices(payload)
+                    terminals = self.hub.update_daily_online_durations(terminals, now)
                 else:
-                    # The five-second live sampler has already calculated the
-                    # authoritative same-day duration. Do not replace it with
-                    # a sparse raw router record during durable persistence.
-                    online = [dict(row) for row in prepared_online if isinstance(row, dict)]
-                    total = max(len(online), _integer(prepared_total))
+                    terminals = [dict(row) for row in prepared_online if isinstance(row, dict)]
+                    total = max(len(terminals), _integer(prepared_total))
             except Exception as exc:
                 self._save_health(accepted=False, count=0, error=str(exc))
                 raise
 
             previous_state = self.hub.load_json(
                 self.hub.DEVICES_FILE,
-                {"online": [], "watched": [], "updatedAt": None},
+                {"online": [], "all": [], "watched": [], "updatedAt": None},
             )
             if not isinstance(previous_state, dict):
-                previous_state = {"online": [], "watched": [], "updatedAt": None}
+                previous_state = {"online": [], "all": [], "watched": [], "updatedAt": None}
             previous_rows = previous_state.get("online") if isinstance(previous_state.get("online"), list) else []
             previous_online = _device_map(self.hub, previous_rows)
+            transitions_enabled = bool(state_doc.get("terminalPresenceNormalizedAt")) or not previous_online
 
-            if not online and previous_online:
+            if not terminals and previous_online:
+                if coverage in {"failed", "partial"}:
+                    self._save_health(accepted=False, count=len(previous_online), error=f"terminal collection {coverage}")
+                    return {
+                        "accepted": False,
+                        "deferredEmpty": True,
+                        "collectionFailed": True,
+                        "coverage": coverage,
+                        "onlineDeviceCount": len(previous_online),
+                    }
                 self.empty_streak += 1
                 if self.empty_streak < EMPTY_CONFIRMATIONS:
-                    self._save_health(accepted=False, count=0, error="empty snapshot awaiting confirmation")
+                    self._save_health(accepted=False, count=len(previous_online), error="empty snapshot awaiting confirmation")
                     return {
                         "accepted": False,
                         "deferredEmpty": True,
@@ -263,37 +272,48 @@ class DurableDeviceHistory:
                 state_doc = {}
             archive = self.hub.load_device_archive()
             hydrated: List[Dict[str, Any]] = []
-            for dev in online:
+            for dev in terminals:
                 current = self.hub.hydrate_device_with_archive(dev, archive, state=state_doc)
-                current["online"] = True
-                current["lastSeenAt"] = stamp
-                current["offlineAt"] = None
                 hydrated.append(current)
             hydrated = self.hub.attach_hub_local_ipv6_to_nas_devices(hydrated, state=state_doc, archive=archive)
-            current_online = _device_map(self.hub, hydrated)
+            current_online = _device_map(self.hub, [row for row in hydrated if row.get("online")])
+            current_offline = _device_map(self.hub, [row for row in hydrated if row.get("presenceState") == "offline"])
+            current_unknown = _device_map(self.hub, [row for row in hydrated if row.get("presenceState") not in {"online", "offline"}])
 
             for mac, dev in current_online.items():
-                if mac not in previous_online:
+                if transitions_enabled and mac not in previous_online:
                     self._add_transition_event("device_online", dev, stamp)
             offline_archive: List[Dict[str, Any]] = []
             for mac, old in previous_online.items():
-                if mac in current_online:
+                if mac in current_online or mac in current_unknown:
                     continue
-                offline = dict(old)
+                source = current_offline.get(mac, old)
+                offline = dict(source)
                 offline["online"] = False
+                offline["presenceState"] = "offline"
                 offline["lastIp"] = _clean(self.hub, old.get("ip") or old.get("lastIp"))
                 offline["ip"] = None
-                offline["offlineAt"] = stamp
+                offline["offlineAt"] = _clean(self.hub, source.get("offlineAt")) or stamp
                 offline["lastChangedAt"] = stamp
-                # Keep the duration accumulated while the terminal was online;
-                # it is needed by the offline card and the traffic ranking.
                 offline["todayOnlineDurationSec"] = _integer(old.get("todayOnlineDurationSec"))
                 offline["todayOnlineDurationText"] = _clean(
                     self.hub,
                     old.get("todayOnlineDurationText"),
                 ) or self.hub.human_duration(offline["todayOnlineDurationSec"])
                 offline["todayOnlineDate"] = _clean(self.hub, old.get("todayOnlineDate")) or now.date().isoformat()
-                self._add_transition_event("device_offline", offline, stamp, old)
+                if transitions_enabled:
+                    self._add_transition_event("device_offline", offline, stamp, old)
+                offline_archive.append(offline)
+            for mac, dev in current_offline.items():
+                if mac in previous_online:
+                    continue
+                offline = dict(dev)
+                offline["online"] = False
+                offline["presenceState"] = "offline"
+                offline["lastIp"] = _clean(self.hub, dev.get("ip") or dev.get("lastIp"))
+                offline["ip"] = None
+                offline["offlineAt"] = _clean(self.hub, dev.get("offlineAt")) or stamp
+                offline["lastChangedAt"] = stamp
                 offline_archive.append(offline)
 
             if offline_archive:
@@ -309,13 +329,19 @@ class DurableDeviceHistory:
                 self.hub.archive_device_snapshots(hydrated)
                 state_doc["deviceArchiveUpdatedAt"] = int(time.time())
 
-            watched = self.hub.build_watched_devices(hydrated, archive=archive, state=state_doc)
+            watched = self.hub.build_watched_devices(
+                hydrated, archive=archive, state=state_doc, emit_events=transitions_enabled
+            )
+            counts = terminal_presence_counts(hydrated)
             devices_state = {
                 "source": "labrelay_durable_snapshot",
                 "updatedAt": stamp,
-                "onlineDeviceCount": len(hydrated),
+                "onlineDeviceCount": counts["online"],
+                "offlineDeviceCount": counts["offline"],
+                "unknownDeviceCount": counts["unknown"],
                 "total": total,
-                "online": hydrated,
+                "online": list(current_online.values()),
+                "all": hydrated,
                 "watched": watched,
             }
             self.hub.save_json(self.hub.DEVICES_FILE, devices_state)
@@ -324,18 +350,25 @@ class DurableDeviceHistory:
             state_doc["router"].update({
                 "name": self.hub.primary_router_name(),
                 "mode": "labrelay_durable_snapshot",
-                "onlineDeviceCount": len(hydrated),
+                "onlineDeviceCount": counts["online"],
+                "offlineDeviceCount": counts["offline"],
+                "unknownDeviceCount": counts["unknown"],
                 "total": total,
                 "devicesUpdatedAt": stamp,
             })
             state_doc["devices"] = watched
+            state_doc["terminalPresenceNormalizedAt"] = stamp
             state_doc["updatedAt"] = stamp
             self.hub.save_json(self.hub.STATE_FILE, state_doc)
-            self._update_rollup(hydrated, previous_online, now)
-            self._save_health(accepted=True, count=len(hydrated))
+            self._update_rollup(
+                list(current_online.values()), previous_online if transitions_enabled else {}, now
+            )
+            self._save_health(accepted=True, count=counts["online"])
             return {
                 "accepted": True,
-                "onlineDeviceCount": len(hydrated),
+                "onlineDeviceCount": counts["online"],
+                "offlineDeviceCount": counts["offline"],
+                "unknownDeviceCount": counts["unknown"],
                 "watchedCount": len(watched),
                 "updatedAt": stamp,
             }

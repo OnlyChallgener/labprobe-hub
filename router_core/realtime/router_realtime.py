@@ -445,6 +445,8 @@ class RouterRealtimeEngine:
         if not isinstance(payload, dict) or _integer(payload.get("sampleEpochMs")) <= 0:
             return
         frame = {"type": "devices_snapshot", "data": dict(payload)}
+        with self._lock:
+            self._latest_devices_frame = frame
         self.broadcast(frame)
 
     def emit_keepalive(self) -> None:

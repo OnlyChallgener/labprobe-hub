@@ -16,6 +16,7 @@ from router_core.driver.reyee_rpc import ReyeeRpcClient
 from router_core.driver.reyee_session import ReyeeSessionManager
 from router_core.errors import RouterRpcExecutionError, RouterValidationError, from_legacy_error
 from router_core.wan import build_wan_inventory
+from router_core.terminal_presence import normalize_terminal_presence, strict_terminal_schema
 from router_capabilities import firmware_features
 
 
@@ -311,15 +312,19 @@ class ReyeeEWebDriver(RouterDriver):
                         no_parse=True,
                     ))
                     rows = raw.get("list", []) if isinstance(raw, dict) else []
+                    strict = strict_terminal_schema(raw)
                     result: List[Dict[str, Any]] = []
                     for item in rows:
                         if not isinstance(item, dict):
                             continue
+                        online, presence_state = normalize_terminal_presence(item, strict)
                         normalized_item = {
                             **item,
                             "mac": str(item.get("mac") or "").lower(),
                             "ipv4": item.get("userIp") or "",
-                            "online": True,
+                            "online": online,
+                            "presenceState": presence_state,
+                            "offlineAt": item.get("offlinetime") if not online else "",
                         }
                         upload_value = item.get("uploadBps") if item.get("uploadBps") is not None else item.get("flowUp")
                         download_value = item.get("downloadBps") if item.get("downloadBps") is not None else item.get("flowDown")
