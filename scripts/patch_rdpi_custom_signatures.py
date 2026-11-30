@@ -10,6 +10,7 @@ Allows reading, adding, modifying, removing custom application signatures in
 
 import argparse
 import json
+import os
 import sys
 import paramiko
 from paramiko.transport import Transport
@@ -21,10 +22,10 @@ RSAKey.HASHES["ssh-rsa"] = hashes.SHA1
 Transport._key_info["ssh-rsa"] = RSAKey
 Transport._preferred_keys = ("ssh-rsa", "rsa-sha2-512", "rsa-sha2-256", "ssh-ed25519")
 
-DEFAULT_HOST = "111.23.167.108"
-DEFAULT_PORT = 13512
-DEFAULT_USER = "root"
-DEFAULT_PASS = "Re238950"
+DEFAULT_HOST = os.environ.get("LABPROBE_ROUTER_HOST", "")
+DEFAULT_PORT = int(os.environ.get("LABPROBE_ROUTER_PORT", "22"))
+DEFAULT_USER = os.environ.get("LABPROBE_ROUTER_USER", "")
+DEFAULT_PASS = os.environ.get("LABPROBE_ROUTER_PASSWORD", "")
 REMOTE_DB_PATH = "/usr/share/ndpi/db.default.json"
 REMOTE_BAK_PATH = "/usr/share/ndpi/db.default.json.bak"
 

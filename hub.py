@@ -105,6 +105,9 @@ DATA_LOCK_BYPASS_PREFIXES = (
 )
 REFRESH_RUNNING = False
 STATUS_REFRESH_TTL_SEC = int(os.environ.get("STATUS_REFRESH_TTL_SEC", "180"))
+STATUS_REFRESH_TRIGGER_INTERVAL_SEC = 60.0
+STATUS_REFRESH_TRIGGER_LOCK = threading.Lock()
+LAST_STATUS_REFRESH_TRIGGER_AT = 0.0
 STORE = SQLiteStore(DATA_DIR, BACKUPS_DIR, DB_PATH)
 CHILD_GUARD_COMMANDS = RouterCommandStore(DATA_DIR)
 UPDATE_REPOSITORY_ROOT = (os.environ.get("UPDATE_REPOSITORY_ROOT") or "").strip().rstrip("/") or "https://github.com/OnlyChallgener/labprobe-hub/releases/latest/download"
@@ -444,6 +447,19 @@ def lock_request_data():
         request.path == "/api/router/config" and request.method != "GET"
     ):
         return
+    if request.method in {"GET", "HEAD"} and any(
+        request.path == prefix or request.path.startswith(prefix + "/")
+        for prefix in (
+            "/api/sync/revision",
+            "/api/sync/snapshot",
+            "/api/sync/changes",
+            "/api/status",
+            "/api/devices",
+            "/api/events",
+            "/api/daily",
+        )
+    ):
+        return
     if not request_uses_data_lock(request.path):
         return
     if not DATA_LOCK.acquire(timeout=DATA_LOCK_REQUEST_TIMEOUT_SECONDS):
@@ -486,17 +502,19 @@ def load_json(path: Path, default: Any) -> Any:
         return default
 
 
-def _compact_runtime_document(value: Any) -> Any:
+def _compact_runtime_document(value: Any, extra_blocked: Optional[set[str]] = None) -> Any:
     """Remove bulky diagnostics that are not consumed by the App or sync API."""
     if isinstance(value, list):
-        return [_compact_runtime_document(item) for item in value]
+        return [_compact_runtime_document(item, extra_blocked) for item in value]
     if not isinstance(value, dict):
         if isinstance(value, str) and len(value) > 65536:
             return value[:65536]
         return value
     blocked = {"raw", "rawData", "debug", "debugInfo", "packetSamples", "scanResults", "samples"}
+    if extra_blocked:
+        blocked.update(extra_blocked)
     return {
-        key: _compact_runtime_document(child)
+        key: _compact_runtime_document(child, extra_blocked)
         for key, child in value.items()
         if key not in blocked
     }
@@ -1182,8 +1200,22 @@ def get_route_source_ipv6() -> str:
     return ""
 
 
+LOCAL_PROBE_TTL_SEC = 30.0
+_LOCAL_PROBE_LOCK = threading.Lock()
+_LOCAL_IPV6_RECORDS_CACHE_AT = 0.0
+_LOCAL_IPV6_RECORDS_CACHE: List[Dict[str, Any]] = []
+_LOCAL_LAN_IPV4_CACHE_AT = 0.0
+_LOCAL_LAN_IPV4_CACHE = ""
+
+
 def get_local_lan_ipv4() -> str:
     """Return the host LAN IPv4, including RFC1918 addresses."""
+    global _LOCAL_LAN_IPV4_CACHE_AT, _LOCAL_LAN_IPV4_CACHE
+    now = time.monotonic()
+    with _LOCAL_PROBE_LOCK:
+        if now - _LOCAL_LAN_IPV4_CACHE_AT < LOCAL_PROBE_TTL_SEC:
+            return _LOCAL_LAN_IPV4_CACHE
+    value = ""
     for target in ["1.1.1.1", "8.8.8.8"]:
         try:
             out = subprocess.check_output(["ip", "-4", "route", "get", target], text=True, timeout=3)
@@ -1195,10 +1227,14 @@ def get_local_lan_ipv4() -> str:
         try:
             addr = ipaddress.ip_address(match.group(1))
             if addr.version == 4 and not addr.is_loopback and not addr.is_unspecified:
-                return str(addr)
+                value = str(addr)
+                break
         except Exception:
             pass
-    return ""
+    with _LOCAL_PROBE_LOCK:
+        _LOCAL_LAN_IPV4_CACHE = value
+        _LOCAL_LAN_IPV4_CACHE_AT = time.monotonic()
+    return value
 
 
 def get_local_global_ip(ipv6: bool = False) -> str:
@@ -1416,15 +1452,44 @@ def merge_non_empty(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, 
     return out
 
 
+def _compact_device_archive_ipv6(data: Dict[str, Dict[str, Any]]) -> bool:
+    changed = False
+    for snapshot in data.values():
+        if not isinstance(snapshot, dict):
+            continue
+        records = snapshot.get("ipv6Records")
+        if not isinstance(records, list) or not records:
+            continue
+        if len(records) <= 24 and all(
+            isinstance(record, dict)
+            and len(str(record.get("source") or "")) <= 128
+            and len(str(record.get("state") or "")) <= 32
+            and len(str(record.get("dev") or "")) <= 64
+            for record in records
+        ):
+            continue
+        compact = normalize_ipv6_records(records)
+        if compact != records:
+            snapshot["ipv6Records"] = compact
+            changed = True
+    return changed
+
+
 def load_device_archive() -> Dict[str, Dict[str, Any]]:
     raw = load_json(DEVICE_ARCHIVE_FILE, {})
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    if _compact_device_archive_ipv6(raw):
+        save_device_archive(raw)
+    return raw
 
 
 def save_device_archive(data: Dict[str, Dict[str, Any]]) -> None:
     # MAC 数量很少，但仍然限制一下，避免无限增长。
     items = list(data.items())[-500:]
-    save_json(DEVICE_ARCHIVE_FILE, dict(items))
+    compacted = dict(items)
+    _compact_device_archive_ipv6(compacted)
+    save_json(DEVICE_ARCHIVE_FILE, compacted)
 
 
 def _archive_device_snapshot(archive: Dict[str, Dict[str, Any]], dev: Dict[str, Any]) -> None:
@@ -1506,8 +1571,9 @@ def hydrate_device_with_archive(
     current_prefixes = normalize_ipv6_prefixes((state.get("router") or {}).get("lanIpv6Prefixes") or [])
     ipv6_records = normalize_ipv6_records(out.get("ipv6Records") or old.get("ipv6Records") or [], current_prefixes)
     if ipv6_records:
-        best = pick_primary_ipv6(ipv6_records)
-        ordered = [best] + [r["ip"] for r in sorted(ipv6_records, key=score_ipv6_record, reverse=True) if r.get("ip") != best]
+        ranked = ranked_ipv6_records(ipv6_records)
+        best = clean_saved_value(ranked[0].get("ip")) if ranked else ""
+        ordered = [record["ip"] for record in ranked]
         out["ipv6Records"] = ipv6_records
         out["ipv6List"] = normalize_ipv6_list(ordered)
         if best:
@@ -1874,12 +1940,23 @@ def score_ipv6_record(rec: Dict[str, Any]) -> int:
     return score
 
 
+def ranked_ipv6_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    ranked = []
+    for record in records:
+        score = score_ipv6_record(record)
+        if score > -9999:
+            ranked.append((
+                score,
+                time_to_epoch(record.get("lastReachable") or record.get("lastSeen")),
+                record,
+            ))
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [record for _score, _seen, record in ranked]
+
+
 def pick_primary_ipv6(records: List[Dict[str, Any]]) -> str:
-    valid = [r for r in records if score_ipv6_record(r) > -9999]
-    if not valid:
-        return ""
-    valid.sort(key=lambda r: (score_ipv6_record(r), time_to_epoch(r.get("lastReachable") or r.get("lastSeen"))), reverse=True)
-    return clean_saved_value(valid[0].get("ip"))
+    ranked = ranked_ipv6_records(records)
+    return clean_saved_value(ranked[0].get("ip")) if ranked else ""
 
 
 def normalize_ipv6_records(records: Any, current_prefixes: Optional[List[str]] = None) -> List[Dict[str, Any]]:
@@ -1898,8 +1975,8 @@ def normalize_ipv6_records(records: Any, current_prefixes: Optional[List[str]] =
         if not ips:
             continue
         ip = ips[0]
-        state = clean_saved_value(item.get("state") or item.get("ndState"))
-        source = clean_saved_value(item.get("source")) or "unknown"
+        state = clean_saved_value(item.get("state") or item.get("ndState"))[:32]
+        source = (clean_saved_value(item.get("source")) or "unknown")[:128]
         current_prefix = ipv6_in_prefixes(ip, current_prefixes) if current_prefixes else bool(item.get("currentPrefix"))
         rec = {
             "ip": ip,
@@ -1908,7 +1985,7 @@ def normalize_ipv6_records(records: Any, current_prefixes: Optional[List[str]] =
             "lastReachable": clean_saved_value(item.get("lastReachable")),
             "source": source,
             "state": state,
-            "dev": clean_saved_value(item.get("dev") or item.get("iface") or item.get("ifname")),
+            "dev": clean_saved_value(item.get("dev") or item.get("iface") or item.get("ifname"))[:64],
             "currentPrefix": current_prefix,
             "temporary": bool(item.get("temporary")) or is_temporary_ipv6(ip, source),
             "primary": bool(item.get("primary")),
@@ -1935,6 +2012,11 @@ def local_hub_ipv6_records() -> List[Dict[str, Any]]:
     the APP can prefer a compact stable address while rejecting deprecated or
     tentative ones.
     """
+    global _LOCAL_IPV6_RECORDS_CACHE_AT, _LOCAL_IPV6_RECORDS_CACHE
+    now = time.monotonic()
+    with _LOCAL_PROBE_LOCK:
+        if now - _LOCAL_IPV6_RECORDS_CACHE_AT < LOCAL_PROBE_TTL_SEC:
+            return [dict(row) for row in _LOCAL_IPV6_RECORDS_CACHE]
     stamp = now_str()
     route_src = normalize_ipv6_list([get_route_source_ipv6()])
     primary_ip = route_src[0] if route_src else ""
@@ -2012,7 +2094,11 @@ def local_hub_ipv6_records() -> List[Dict[str, Any]]:
     dedup: Dict[str, Dict[str, Any]] = {}
     for row in rows:
         dedup[row["ip"]] = row
-    return list(dedup.values())[:24]
+    result = list(dedup.values())[:24]
+    with _LOCAL_PROBE_LOCK:
+        _LOCAL_IPV6_RECORDS_CACHE = [dict(row) for row in result]
+        _LOCAL_IPV6_RECORDS_CACHE_AT = time.monotonic()
+    return result
 
 
 def configured_nas_macs() -> set:
@@ -2139,10 +2225,11 @@ def attach_hub_local_ipv6_to_nas_devices(
             existing.update(local_rec)
             by_ip[local_ip] = existing
         merged = normalize_ipv6_records(list(by_ip.values()), current_prefixes)
-        best = pick_primary_ipv6(merged)
+        ranked = ranked_ipv6_records(merged)
+        best = clean_saved_value(ranked[0].get("ip")) if ranked else ""
         for record in merged:
             record["primary"] = bool(best and record.get("ip") == best)
-        ordered = [best] + [r["ip"] for r in sorted(merged, key=score_ipv6_record, reverse=True) if r.get("ip") != best]
+        ordered = [record["ip"] for record in ranked]
         dev["ipv6Records"] = merged
         dev["ipv6List"] = normalize_ipv6_list(ordered)
         if best:
@@ -2497,6 +2584,18 @@ def refresh_ddns_and_exit(state: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
+ROUTER_PUSH_LOCK = threading.RLock()
+ROUTER_PUSH_SAVE_INTERVAL_SEC = 5.0
+ROUTER_PUSH_NEIGHBOR_MERGE_INTERVAL_SEC = 30.0
+ROUTER_PUSH_CACHE: Dict[str, Any] = {
+    "state": {},
+    "stableUpdate": None,
+    "savedAt": 0.0,
+    "neighborKey": None,
+    "neighborMergedAt": 0.0,
+}
+
+
 def check_push_token() -> bool:
     token = request.headers.get("X-LabProbe-Token", "").strip()
     if token and token in {get_hook_token(), get_app_token()}:
@@ -2517,7 +2616,11 @@ def api_router_push():
     event_time = datetime.fromtimestamp(float(ts), tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S") if ts else now_str()
 
     if typ == "snapshot":
-        state = load_json(STATE_FILE, {})
+        with ROUTER_PUSH_LOCK:
+            state = ROUTER_PUSH_CACHE.get("state")
+            if not isinstance(state, dict):
+                state = load_json(STATE_FILE, {})
+                ROUTER_PUSH_CACHE["state"] = state
         state.setdefault("router", {})
         state.setdefault("nas", {})
         router_name = clean_saved_value(payload.get("router")) or primary_router_name()
@@ -2578,24 +2681,54 @@ def api_router_push():
 
         # v0.7.7：路由脚本可附带 IPv6 邻居表；Hub 只按 MAC 合并到设备归档。
         neighbors = parse_ipv6_neighbors(payload)
-        ipv6_changed = merge_ipv6_neighbors_to_archive(neighbors, lan_prefixes or state.get("router", {}).get("lanIpv6Prefixes") or [])
-        if neighbors:
-            devices_state = load_json(DEVICES_FILE, {"online": [], "watched": [], "updatedAt": None})
-            archive = load_device_archive()
-            devices_state["online"] = [hydrate_device_with_archive(d, archive) for d in (devices_state.get("online") or [])]
-            devices_state["watched"] = [hydrate_device_with_archive(d, archive) for d in (devices_state.get("watched") or [])]
-            devices_state["updatedAt"] = event_time
-            save_json(DEVICES_FILE, devices_state)
+        neighbor_key = tuple(sorted(
+            (
+                norm_mac(item.get("mac")),
+                clean_saved_value(item.get("ip")),
+                clean_saved_value(item.get("state")),
+                clean_saved_value(item.get("dev")),
+                clean_saved_value(item.get("source")),
+            )
+            for item in neighbors
+            if isinstance(item, dict)
+        ))
+        stable_update = {key: value for key, value in router_update.items() if key != "routerUpdatedAt"}
+        now_mono = time.monotonic()
+        with ROUTER_PUSH_LOCK:
+            cached_state = ROUTER_PUSH_CACHE.get("state")
+            if not isinstance(cached_state, dict):
+                cached_state = load_json(STATE_FILE, {})
+            state_due = (
+                ROUTER_PUSH_CACHE.get("stableUpdate") != stable_update
+                or now_mono - float(ROUTER_PUSH_CACHE.get("savedAt") or 0.0) >= ROUTER_PUSH_SAVE_INTERVAL_SEC
+            )
+            merge_due = (
+                ROUTER_PUSH_CACHE.get("neighborKey") != neighbor_key
+                or now_mono - float(ROUTER_PUSH_CACHE.get("neighborMergedAt") or 0.0) >= ROUTER_PUSH_NEIGHBOR_MERGE_INTERVAL_SEC
+            )
+            state = load_json(STATE_FILE, {}) if state_due else cached_state
+            if not isinstance(state, dict):
+                state = {}
+            state.setdefault("router", {})
+            state.setdefault("nas", {})
+            state["router"].update(router_update)
+            state["updatedAt"] = event_time
+            if state_due:
+                save_json(STATE_FILE, state)
+                ROUTER_PUSH_CACHE["stableUpdate"] = stable_update
+                ROUTER_PUSH_CACHE["savedAt"] = now_mono
+            ROUTER_PUSH_CACHE["state"] = state
 
-        # v0.7.5：/api/router/push 只允许更新 router.*。
-        # NAS IPv4 / NAS IPv6 是 Hub/NAS 本机出口，不能由路由脚本清空，也不能因为和路由 WAN6 相同就隐藏。
-        # 某些桥接场景下 NAS 出口 IPv6 与路由 WAN6 可能相同，这仍然是有效的 NAS IPv6。
-
-        state["updatedAt"] = event_time
-        save_json(STATE_FILE, state)
+            if merge_due:
+                prefixes = lan_prefixes or state.get("router", {}).get("lanIpv6Prefixes") or []
+                ipv6_changed = merge_ipv6_neighbors_to_archive(neighbors, prefixes)
+                ROUTER_PUSH_CACHE["neighborKey"] = neighbor_key
+                ROUTER_PUSH_CACHE["neighborMergedAt"] = now_mono
+            else:
+                ipv6_changed = 0
 
         nas_state = state.get("nas") if isinstance(state.get("nas"), dict) else {}
-        if not clean_saved_value(nas_state.get("exitIpv4")) or not clean_saved_value(nas_state.get("exitIpv6")):
+        if state_due and (not clean_saved_value(nas_state.get("exitIpv4")) or not clean_saved_value(nas_state.get("exitIpv6"))):
             try:
                 trigger_status_refresh_if_needed(state, force=True)
             except Exception:
@@ -2671,8 +2804,11 @@ HEALTH_CONFIGURATION_STATUS = configuration_report()
 HEALTH_CHECKED_AT = now_str()
 
 
-def status_document() -> Dict[str, Any]:
-    state = load_json(STATE_FILE, {})
+def status_document(
+    state: Optional[Dict[str, Any]] = None,
+    devices_state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    state = state if isinstance(state, dict) else load_json(STATE_FILE, {})
     state["hub"] = {
         **(state.get("hub") if isinstance(state.get("hub"), dict) else {}),
         "name": hub_name(),
@@ -2687,10 +2823,10 @@ def status_document() -> Dict[str, Any]:
     stun_srv = globals().get("STUN_SERVICE")
     if stun_srv is not None:
         try:
-            state["stunRules"] = stun_srv.rows()
+            state["stunRules"] = stun_srv.rows_cached()
         except Exception:
             pass
-    devices_state = load_json(DEVICES_FILE, {"updatedAt": None})
+    devices_state = devices_state if isinstance(devices_state, dict) else load_json(DEVICES_FILE, {"updatedAt": None})
     state["devicesUpdatedAt"] = devices_state.get("updatedAt")
     if isinstance(state.get("hub"), dict):
         state["hub"]["updatedAt"] = state.get("updatedAt") or devices_state.get("updatedAt")
@@ -2718,27 +2854,34 @@ def mqtt_client_config(include_secret: bool = True) -> Dict[str, Any]:
 
 
 def build_sync_snapshot() -> Dict[str, Any]:
-    # Retry if a writer advances the revision between document reads.
-    for _ in range(3):
-        before = STORE.revision_info()["revision"]
-        state = status_document()
-        devices_state = load_json(DEVICES_FILE, {"online": [], "watched": [], "updatedAt": None})
-        if isinstance(state.get("hub"), dict):
-            state["hub"]["updatedAt"] = state.get("updatedAt") or devices_state.get("updatedAt")
-        archive = load_device_archive()
-        online = [hydrate_device_with_archive(d, archive, state=state) for d in (devices_state.get("online", []) or [])]
-        watched = [hydrate_device_with_archive(d, archive, state=state) for d in (devices_state.get("watched", []) or [])]
-        offline = archived_offline_devices(online, archive, state=state)
-        events = [e for e in load_json(EVENTS_FILE, []) if not e.get("deleted")]
-        after = STORE.revision_info()["revision"]
-        if before == after:
-            break
+    documents, revision = STORE.read_many({
+        STATE_FILE: {},
+        DEVICES_FILE: {"online": [], "watched": [], "updatedAt": None},
+        DEVICE_ARCHIVE_FILE: {},
+        EVENTS_FILE: [],
+    })
+    state = documents[STATE_FILE]
+    devices_state = documents[DEVICES_FILE]
+    archive = documents[DEVICE_ARCHIVE_FILE]
+    status = status_document(state=state, devices_state=devices_state)
+    online = [hydrate_device_with_archive(device, archive, state=status) for device in (devices_state.get("online", []) or [])]
+    from hub0934_fixes import canonical_watched_devices
+    import sys
+    watched = canonical_watched_devices(
+        sys.modules[__name__],
+        online,
+        archive=archive,
+        state=status,
+        previous=devices_state.get("watched", []),
+    )
+    offline = archived_offline_devices(online, archive, state=status)
+    events = [_compact_runtime_document(event, {"ipv6Records", "ipv6Candidates"}) for event in documents[EVENTS_FILE] if not event.get("deleted")]
     return {
         "ok": True,
-        "revision": after,
-        "sequence": after,
+        "revision": revision,
+        "sequence": revision,
         "generatedAt": now_str(),
-        "status": state,
+        "status": status,
         "devices": {
             "updatedAt": devices_state.get("updatedAt"),
             "onlineDeviceCount": devices_state.get("onlineDeviceCount", len(online)),
@@ -3980,12 +4123,13 @@ def _child_guard_warm_plan_cache(agent_router: str, overview: Dict[str, Any]) ->
         return
     key = _child_guard_router_key(agent_router)
     now = time.time()
+    plan_states = store.guard_plan_states(key)
     for row in overview.get("devices") or []:
         uid = str(row.get("uid") or "") if isinstance(row, dict) else ""
         if not uid:
             continue
-        if store.guard_plan_snapshot(key, uid) is not None and \
-                now - store.guard_plans_updated_at(key, uid) < CHILD_GUARD_PLANS_TTL_SECONDS:
+        cached = plan_states.get(uid)
+        if cached is not None and now - int(cached.get("updatedAt") or 0) < CHILD_GUARD_PLANS_TTL_SECONDS:
             continue
         _child_guard_refresh_async(agent_router, "get_plans", {"uid": uid})
 
@@ -4588,6 +4732,8 @@ def _router_dashboard_public() -> Dict[str, Any]:
         "refreshNonce": refresh_nonce,
         "serverTime": now_str(),
     })
+    from router_capabilities import firmware_features
+    result["ipv6ConnectionCount"] = bool(firmware_features(str(result.get("router") or ""), True).get("ipv6ConnectionCount"))
     return result
 
 
@@ -5198,13 +5344,20 @@ def _refresh_status_cache_worker(force: bool = False) -> None:
 
 
 def trigger_status_refresh_if_needed(state: Dict[str, Any], force: bool = False) -> None:
+    global LAST_STATUS_REFRESH_TRIGGER_AT
     hub = state.get("hub") if isinstance(state.get("hub"), dict) else {}
     nas = state.get("nas") if isinstance(state.get("nas"), dict) else {}
     last = time_to_epoch(hub.get("backgroundRefreshedAt") or state.get("updatedAt"))
     missing_nas_exit = not clean_saved_value(nas.get("exitIpv4")) or not clean_saved_value(nas.get("exitIpv6"))
     stale = force or missing_nas_exit or not last or (time.time() - last > STATUS_REFRESH_TTL_SEC)
-    if stale:
-        threading.Thread(target=_refresh_status_cache_worker, kwargs={"force": force or missing_nas_exit}, daemon=True).start()
+    if not stale:
+        return
+    now = time.time()
+    with STATUS_REFRESH_TRIGGER_LOCK:
+        if now - LAST_STATUS_REFRESH_TRIGGER_AT < STATUS_REFRESH_TRIGGER_INTERVAL_SEC:
+            return
+        LAST_STATUS_REFRESH_TRIGGER_AT = now
+    threading.Thread(target=_refresh_status_cache_worker, kwargs={"force": force or missing_nas_exit}, daemon=True).start()
 
 
 
@@ -6227,7 +6380,11 @@ def api_events():
         return jsonify({"ok": True, "duplicate": False, "event": event}), 201
     after = int(request.args.get("after", "0"))
     events = load_json(EVENTS_FILE, [])
-    return jsonify({"ok": True, "events": [e for e in events if int(e.get("id", 0)) > after and not e.get("deleted")]})
+    return jsonify({"ok": True, "events": [
+        _compact_runtime_document(event, {"ipv6Records", "ipv6Candidates"})
+        for event in events
+        if int(event.get("id", 0)) > after and not event.get("deleted")
+    ]})
 
 
 @app.route("/api/events/<int:event_id>", methods=["DELETE"])

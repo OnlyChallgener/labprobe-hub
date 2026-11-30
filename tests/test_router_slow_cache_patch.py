@@ -153,7 +153,7 @@ def test_router_compat_snapshot_marks_byte_contract_and_prefers_bps():
     hub.hydrate_device_with_archive = lambda device, archive, state=None: dict(device)
     hub.archive_device_snapshots = lambda devices: None
     hub.attach_hub_local_ipv6_to_nas_devices = lambda rows, state=None, archive=None: rows
-    hub.build_watched_devices = lambda rows: rows
+    hub.build_watched_devices = lambda rows, **kwargs: rows
     hub.now_str = lambda: "2026-11-24 12:00:00"
     hub.save_json = lambda path, value: saves.append((path, value))
     hub.load_json = lambda path, default: dict(state.get(path, default))

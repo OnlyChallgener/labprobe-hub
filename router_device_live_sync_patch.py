@@ -20,10 +20,10 @@ from typing import Any, Dict, List, Set
 from flask import jsonify
 
 
-POLL_INTERVAL_SECONDS = max(2.0, float(os.environ.get("ROUTER_DEVICE_LIVE_POLL_SEC", "2")))
+POLL_INTERVAL_SECONDS = max(5.0, float(os.environ.get("ROUTER_DEVICE_LIVE_POLL_SEC", "5")))
 PERSIST_INTERVAL_SECONDS = max(
     POLL_INTERVAL_SECONDS,
-    float(os.environ.get("ROUTER_DEVICE_PERSIST_SEC", "30")),
+    float(os.environ.get("ROUTER_DEVICE_PERSIST_SEC", "60")),
 )
 EMPTY_CONFIRMATIONS = 2
 
@@ -145,7 +145,7 @@ class RouterDeviceLiveSync:
             if connection_value is not None:
                 row["connectionCount"] = _as_int(connection_value)
             rows.append(row)
-        rows = self.hub.attach_hub_local_ipv6_to_nas_devices(rows)
+        rows = self.hub.attach_hub_local_ipv6_to_nas_devices(rows, state=state_doc, archive=archive)
         rows.sort(key=lambda row: self.hub.norm_mac(row.get("mac")))
         return rows, total
 

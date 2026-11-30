@@ -93,6 +93,57 @@ def _running_rule(tmp_path, payload=None):
     return hub, client, service, rule, hub.app.test_client()
 
 
+def test_native_and_firewall_binding_saves_skip_unchanged_rows(tmp_path):
+    hub = _hub(tmp_path)
+    service = StunService(hub, _Client())
+    saves = []
+    original_save = hub.save_json
+
+    def save(path, value):
+        saves.append(Path(path))
+        original_save(path, value)
+
+    hub.save_json = save
+    native = {"stun-1": {"state": "ready", "fingerprint": "abc"}}
+    firewall = {"stun-1": {"state": "ready", "uuid": "fw-1"}}
+
+    service._save_native_mapping_bindings(native)
+    service._save_native_mapping_bindings(dict(native))
+    service._save_firewall_bindings(firewall)
+    service._save_firewall_bindings(dict(firewall))
+
+    assert saves == [service.native_mapping_path, service.firewall_path]
+
+
+def test_status_reconciliation_is_throttled_between_agent_heartbeats(tmp_path, monkeypatch):
+    _, _, _, _, app = _running_rule(tmp_path)
+    started = []
+
+    class FakeThread:
+        def __init__(self, *, target, name, daemon):
+            started.append(name)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr("stun_service.threading.Thread", FakeThread)
+
+    assert app.post("/api/router/stun/status?router=router", json={"rules": []}).status_code == 200
+    assert app.post("/api/router/stun/status?router=router", json={"rules": []}).status_code == 200
+
+    assert started == ["stun-reconcile"]
+
+
+def test_rows_cached_does_not_probe_router_state(tmp_path):
+    hub, client, service, rule, _ = _running_rule(tmp_path)
+    client.native_reads = 0
+    client.firewall_reads = 0
+    rows = service.rows_cached()
+    assert rows[0]["id"] == rule["id"]
+    assert client.native_reads == 0
+    assert client.firewall_reads == 0
+
+
 def test_stun_rule_carries_wan_into_native_mapping_and_firewall(tmp_path):
     service = StunService(_hub(tmp_path), _Client())
     rule = service.clean_rule({

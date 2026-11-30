@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "labrelay"
-version = "0.2.83"
+version = "0.2.86"
 dependencies = [
  "anyhow",
  "futures-util",

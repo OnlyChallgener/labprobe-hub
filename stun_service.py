@@ -181,6 +181,7 @@ class StunService:
         self.firewall_path = Path(hub.DATA_DIR) / "stun_firewall.json"
         self.native_mapping_path = Path(hub.DATA_DIR) / "stun_native_portmap.json"
         self._native_fingerprints_reconciled = False
+        self.last_reconcile_at = 0.0
         self._migrate_legacy_tcp_server()
 
     def _document(self) -> Dict[str, Any]:
@@ -527,6 +528,8 @@ class StunService:
         return {str(key): dict(value) for key, value in rows.items() if isinstance(value, dict)} if isinstance(rows, dict) else {}
 
     def _save_firewall_bindings(self, rows: Dict[str, Dict[str, Any]]) -> None:
+        if self._firewall_bindings() == rows:
+            return
         self.hub.save_json(self.firewall_path, {"updatedAt": _now_text(), "rules": rows})
 
     def _native_mapping_bindings(self) -> Dict[str, Dict[str, Any]]:
@@ -535,6 +538,8 @@ class StunService:
         return {str(key): dict(value) for key, value in rows.items() if isinstance(value, dict)} if isinstance(rows, dict) else {}
 
     def _save_native_mapping_bindings(self, rows: Dict[str, Dict[str, Any]]) -> None:
+        if self._native_mapping_bindings() == rows:
+            return
         self.hub.save_json(self.native_mapping_path, {"updatedAt": _now_text(), "rules": rows})
 
     def _reconcile_native_mapping_fingerprints(self) -> None:
@@ -947,10 +952,14 @@ class StunService:
                 raise RuntimeError(f"{error}; STUN 回滚失败：{'；'.join(rollback_errors)}") from error
             raise
 
-    def rows(self) -> List[Dict[str, Any]]:
+    def rows_cached(self) -> List[Dict[str, Any]]:
+        return self.rows(reconcile=False)
+
+    def rows(self, reconcile: bool = True) -> List[Dict[str, Any]]:
         reported = self._reported_rules()
         document = self._document()
-        self._reconcile_native_mapping_fingerprints()
+        if reconcile:
+            self._reconcile_native_mapping_fingerprints()
         firewall_bindings = self._firewall_bindings()
         native_bindings = self._native_mapping_bindings()
         desired = {rule["id"]: rule for rule in document["rules"]}
@@ -966,7 +975,7 @@ class StunService:
             and firewall_bindings.get(rule["id"], {}).get("state") == "manual_change"
         ]
         observed_firewall = {}
-        if unowned_relay_rules:
+        if reconcile and unowned_relay_rules:
             try:
                 snapshot = self.client.firewall(False)
                 rows = snapshot.get("list", []) if isinstance(snapshot, dict) else []
@@ -1370,6 +1379,10 @@ def create_stun_blueprint(hub: Any, service: StunService) -> Blueprint:
             finally:
                 service.reconcile_lock.release()
 
+        now = time.monotonic()
+        if now - service.last_reconcile_at < 15.0:
+            return jsonify({"ok": True, "receivedAt": record["receivedAt"]})
+        service.last_reconcile_at = now
         threading.Thread(target=reconcile_native, name="stun-reconcile", daemon=True).start()
         return jsonify({"ok": True, "receivedAt": record["receivedAt"]})
 

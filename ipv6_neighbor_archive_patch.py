@@ -26,18 +26,22 @@ def install_ipv6_neighbor_archive_patch(hub: Any):
             return 0
 
         current_prefixes = current_prefixes or []
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for neighbor in neighbors:
+            mac = hub.norm_mac(neighbor.get("mac"))
+            ip = hub.clean_saved_value(neighbor.get("ip"))
+            if mac and ip:
+                grouped.setdefault(mac, []).append(neighbor)
+        if not grouped:
+            return 0
+
         archive = hub.load_device_archive()
         changed = 0
         nas_macs = hub.configured_nas_macs()
         local_records = hub.local_hub_ipv6_records()
         local_lan_ipv4 = hub.get_local_lan_ipv4()
 
-        for neighbor in neighbors:
-            mac = hub.norm_mac(neighbor.get("mac"))
-            ip = hub.clean_saved_value(neighbor.get("ip"))
-            if not mac or not ip:
-                continue
-
+        for mac, device_neighbors in grouped.items():
             old = archive.get(mac, {})
             is_nas = mac in nas_macs or bool(
                 local_lan_ipv4
@@ -49,28 +53,30 @@ def install_ipv6_neighbor_archive_patch(hub: Any):
             )
             by_ip = {record.get("ip"): record for record in old_records if record.get("ip")}
 
-            source = hub.clean_saved_value(neighbor.get("source")) or "router_ndp"
-            if is_nas:
-                # Router NDP for the Hub/NAS is cross-check data only.  The
-                # Hub-local probe remains authoritative for the NAS address.
-                source = "router_ndp_crosscheck"
-            seen_at = hub.clean_saved_value(neighbor.get("seenAt")) or hub.now_str()
-            record = by_ip.get(ip, {"ip": ip, "firstSeen": seen_at})
-            record["lastSeen"] = seen_at
-            record["source"] = source
-            record["state"] = hub.clean_saved_value(neighbor.get("state"))
-            record["dev"] = hub.clean_saved_value(neighbor.get("dev"))
-            record["currentPrefix"] = hub.ipv6_in_prefixes(ip, current_prefixes)
-            record["temporary"] = hub.is_temporary_ipv6(ip, source)
-            record["primary"] = False
-            if record["state"].upper() in {"REACHABLE", "DELAY", "PROBE", "LEASED"}:
-                record["lastReachable"] = seen_at
-            record["historical"] = bool(
-                current_prefixes
-                and not record["currentPrefix"]
-                and not hub.is_ula_ipv6(ip)
-            )
-            by_ip[ip] = record
+            for neighbor in device_neighbors:
+                ip = hub.clean_saved_value(neighbor.get("ip"))
+                source = hub.clean_saved_value(neighbor.get("source")) or "router_ndp"
+                if is_nas:
+                    # Router NDP for the Hub/NAS is cross-check data only.  The
+                    # Hub-local probe remains authoritative for the NAS address.
+                    source = "router_ndp_crosscheck"
+                seen_at = hub.clean_saved_value(neighbor.get("seenAt")) or hub.now_str()
+                record = by_ip.get(ip, {"ip": ip, "firstSeen": seen_at})
+                record["lastSeen"] = seen_at
+                record["source"] = source
+                record["state"] = hub.clean_saved_value(neighbor.get("state"))
+                record["dev"] = hub.clean_saved_value(neighbor.get("dev"))
+                record["currentPrefix"] = hub.ipv6_in_prefixes(ip, current_prefixes)
+                record["temporary"] = hub.is_temporary_ipv6(ip, source)
+                record["primary"] = False
+                if record["state"].upper() in {"REACHABLE", "DELAY", "PROBE", "LEASED"}:
+                    record["lastReachable"] = seen_at
+                record["historical"] = bool(
+                    current_prefixes
+                    and not record["currentPrefix"]
+                    and not hub.is_ula_ipv6(ip)
+                )
+                by_ip[ip] = record
 
             if is_nas:
                 for local_record in local_records:
@@ -87,15 +93,11 @@ def install_ipv6_neighbor_archive_patch(hub: Any):
             # Re-evaluate all records after prefix changes.  Old GUA addresses
             # stay as history, but no longer win primary selection.
             merged_records = hub.normalize_ipv6_records(list(by_ip.values()), current_prefixes)
-            best = hub.pick_primary_ipv6(merged_records)
+            ranked = hub.ranked_ipv6_records(merged_records)
+            best = hub.clean_saved_value(ranked[0].get("ip")) if ranked else ""
             for merged in merged_records:
                 merged["primary"] = bool(best and merged.get("ip") == best)
-            ipv6_list = [best] + [
-                merged["ip"]
-                for merged in sorted(merged_records, key=hub.score_ipv6_record, reverse=True)
-                if merged.get("ip") != best
-            ]
-            ipv6_list = hub.normalize_ipv6_list(ipv6_list)
+            ipv6_list = hub.normalize_ipv6_list([record["ip"] for record in ranked])
 
             if (
                 merged_records != old.get("ipv6Records")
@@ -112,12 +114,13 @@ def install_ipv6_neighbor_archive_patch(hub: Any):
                 changed += 1
 
             old["mac"] = mac
-            old["ndpState"] = neighbor.get("state")
-            old["ndpDev"] = neighbor.get("dev")
+            old["ndpState"] = device_neighbors[-1].get("state")
+            old["ndpDev"] = device_neighbors[-1].get("dev")
             old["archivedAt"] = hub.now_str()
             archive[mac] = old
 
-        hub.save_device_archive(archive)
+        if changed:
+            hub.save_device_archive(archive)
         return changed
 
     hub.merge_ipv6_neighbors_to_archive = merge_ipv6_neighbors_to_archive

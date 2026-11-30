@@ -52,6 +52,13 @@ def _request_lock_is_acquired(path: str, method: str = "GET") -> bool:
         ("/api/portmaps", "GET"),
         ("/api/ddns", "GET"),
         ("/hook/ruijie/devices", "POST"),
+        ("/api/sync/revision", "GET"),
+        ("/api/sync/snapshot", "GET"),
+        ("/api/sync/changes", "GET"),
+        ("/api/status", "GET"),
+        ("/api/devices", "GET"),
+        ("/api/events", "GET"),
+        ("/api/daily", "GET"),
     ],
 )
 def test_long_lived_and_router_io_paths_do_not_acquire_request_wide_data_lock(path, method):
@@ -131,7 +138,7 @@ def test_busy_request_data_lock_returns_bounded_503(monkeypatch):
     assert entered.wait(timeout=1)
     monkeypatch.setattr(hub, "DATA_LOCK_REQUEST_TIMEOUT_SECONDS", 0.01)
     try:
-        with hub.app.test_request_context("/api/status"):
+        with hub.app.test_request_context("/api/config"):
             response, status = hub.lock_request_data()
             assert status == 503
             assert response.get_json()["error"] == "HUB_DATA_BUSY"

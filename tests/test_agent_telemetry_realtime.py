@@ -79,12 +79,18 @@ def test_agent_telemetry_produces_the_first_router_frame_when_eweb_is_absent():
     assert data["sampleEpochMs"] > 0
 
 
-def test_agent_telemetry_yields_to_a_fresh_eweb_sample():
+def test_agent_telemetry_supplements_missing_fields_without_overriding_fresh_eweb():
     engine = RouterRealtimeEngine()
     engine.accept_router_fast({"cpuPercent": 5.0, "downloadBps": 100}, int(time.time() * 1000))
     frames = _collect(engine)
     engine.accept_agent_telemetry({"cpuPercent": 99.0, "onlineDeviceCount": 7}, int(time.time() * 1000))
-    assert [f for f in frames if f.get("type") == "router"] == []
+    router = [f for f in frames if f.get("type") == "router"]
+    assert len(router) == 1
+    data = router[0]["data"]
+    assert data["source"] == "router_eweb_ws_fast"
+    assert data["cpuPercent"] == 5.0
+    assert data["downloadBps"] == 100
+    assert data["onlineDeviceCount"] == 7
 
 
 def test_agent_telemetry_takes_over_once_eweb_goes_quiet():
@@ -97,6 +103,46 @@ def test_agent_telemetry_takes_over_once_eweb_goes_quiet():
     assert len(router) == 1
     assert router[0]["data"]["source"] == "agent_dashboard_push"
     assert router[0]["data"]["cpuPercent"] == 12.5
+
+
+def test_agent_connections_refresh_without_overriding_fast_rates():
+    engine = RouterRealtimeEngine()
+    now_ms = int(time.time() * 1000)
+    engine.accept_router_fast({"downloadBps": 100}, now_ms)
+    engine.accept_agent_telemetry({"connections": {"ipv4": 10, "ipv6": 1}}, now_ms)
+    first = engine.router_payload()
+    assert first["source"] == "router_eweb_ws_fast"
+    assert first["downloadBps"] == 100
+    assert first["ipv4Connections"] == 10
+    assert first["connectionsEpochMs"] == now_ms
+
+    engine.accept_agent_telemetry({"connections": {"ipv4": 11, "ipv6": 2}}, now_ms + 1000)
+    second = engine.router_payload()
+    assert second["downloadBps"] == 100
+    assert second["ipv4Connections"] == 11
+    assert second["ipv6Connections"] == 2
+    assert second["connectionsEpochMs"] == now_ms + 1000
+
+
+def test_slow_sample_does_not_refresh_fast_epoch_or_block_agent_takeover():
+    engine = RouterRealtimeEngine()
+    now_ms = int(time.time() * 1000)
+    stale_fast_ms = now_ms - (engine.AGENT_TELEMETRY_TAKEOVER_SECONDS * 1000 + 5000)
+    engine.accept_router_fast({"cpuPercent": 5.0, "downloadBps": 100}, stale_fast_ms)
+    engine.accept_router_slow({"cpuPercent": 6.0, "storagePercent": 20.0}, now_ms)
+    slow = engine.router_payload()
+    assert slow["source"] == "router_eweb_ws_fast"
+    assert slow["sampleEpochMs"] == stale_fast_ms
+    assert slow["slowEpochMs"] == now_ms
+    assert slow["stale"] is True
+
+    frames = _collect(engine)
+    engine.accept_agent_telemetry(BE50_TELEMETRY, now_ms)
+    router = [frame for frame in frames if frame.get("type") == "router"]
+    assert len(router) == 1
+    assert router[0]["data"]["source"] == "agent_dashboard_push"
+    assert router[0]["data"]["ipv4Connections"] == 0
+    assert router[0]["data"]["ipv6Connections"] == 0
 
 
 def test_agent_telemetry_ignores_payloads_without_any_contract_field():

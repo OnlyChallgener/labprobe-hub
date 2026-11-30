@@ -1,3 +1,4 @@
+import copy
 import os
 import tempfile
 import time
@@ -34,7 +35,7 @@ def test_device_hook_throttles_large_archive_writes(monkeypatch):
     monkeypatch.setattr(hub, "hydrate_device_with_archive", lambda device, archive, state=None: device)
     monkeypatch.setattr(hub, "attach_hub_local_ipv6_to_nas_devices", lambda rows: rows)
     monkeypatch.setattr(hub, "archive_device_snapshots", lambda rows: archived.append(rows))
-    monkeypatch.setattr(hub, "build_watched_devices", lambda rows: [])
+    monkeypatch.setattr(hub, "build_watched_devices", lambda rows, **kwargs: [])
     monkeypatch.setattr(hub, "load_json", lambda path, default: state if path == hub.STATE_FILE else default)
     monkeypatch.setattr(hub, "save_json", lambda path, value: None)
 
@@ -61,6 +62,110 @@ def test_archive_device_snapshots_saves_once(monkeypatch):
     assert len(saves) == 1
     assert set(saves[0]) == {"02:00:00:00:00:01", "02:00:00:00:00:02"}
     assert saves[0]["02:00:00:00:00:01"]["lastIp"] == "192.168.1.2"
+
+
+def test_ipv6_ranking_scores_each_record_once(monkeypatch):
+    calls = []
+    original = hub.score_ipv6_record
+
+    def score(record):
+        calls.append(record.get("ip"))
+        return original(record)
+
+    monkeypatch.setattr(hub, "score_ipv6_record", score)
+    records = [
+        {"ip": "2001:4860:4860::8888", "state": "REACHABLE"},
+        {"ip": "2001:4860:4860::8844", "state": "STALE"},
+    ]
+    ranked = hub.ranked_ipv6_records(records)
+    assert len(ranked) == 2
+    assert sorted(calls) == sorted(record["ip"] for record in records)
+
+
+def test_ipv6_records_cap_unbounded_source_and_deduplicate():
+    records = [
+        {
+            "ip": "2001:4860:4860::8888",
+            "source": "router_ndp_" + "x" * 70_000,
+            "state": "REACHABLE",
+            "dev": "br-lan",
+            "lastSeen": "2026-11-30 10:00:00",
+        },
+        {"ip": "2001:4860:4860::8888", "source": "duplicate", "state": "REACHABLE", "dev": "br-lan"},
+        {"ip": "2001:4860:4860::8844", "source": "router_ndp_" + "y" * 70_000},
+    ]
+
+    normalized = hub.normalize_ipv6_records(records)
+
+    assert len(normalized) == 2
+    assert normalized[0]["source"] == "duplicate"
+    assert len(normalized[1]["source"]) == 128
+    assert normalized[0]["state"] == "REACHABLE"
+    assert normalized[0]["dev"] == "br-lan"
+
+
+def test_load_device_archive_compacts_legacy_ipv6_records_once(monkeypatch):
+    archive = {
+        "02:00:00:00:00:01": {
+            "mac": "02:00:00:00:00:01",
+            "ipv6Records": [{
+                "ip": "2001:4860:4860::8888",
+                "source": "router_ndp_" + "x" * 70_000,
+                "state": "REACHABLE",
+                "lastSeen": "2026-11-30 10:00:00",
+            }],
+        }
+    }
+    saves = []
+    monkeypatch.setattr(hub, "load_json", lambda _path, _default: archive)
+    monkeypatch.setattr(hub, "save_device_archive", lambda value: saves.append(value))
+
+    loaded = hub.load_device_archive()
+
+    assert len(saves) == 1
+    assert len(loaded["02:00:00:00:00:01"]["ipv6Records"][0]["source"]) == 128
+    hub.load_device_archive()
+    assert len(saves) == 1
+
+
+def test_router_push_coalesces_unchanged_state_and_neighbor_writes(monkeypatch):
+    state = {"router": {"lanIpv6Prefixes": []}, "nas": {"exitIpv4": "203.0.113.1", "exitIpv6": "2001:db8::1"}}
+    saves = []
+    merges = []
+    monkeypatch.setattr(hub, "check_push_token", lambda: True)
+    monkeypatch.setattr(hub, "load_json", lambda path, default: copy.deepcopy(state))
+    monkeypatch.setattr(hub, "save_json", lambda path, value: saves.append(copy.deepcopy(value)))
+    monkeypatch.setattr(hub, "parse_ipv6_neighbors", lambda payload: [])
+    monkeypatch.setattr(hub, "merge_ipv6_neighbors_to_archive", lambda rows, prefixes: merges.append((rows, prefixes)) or 0, raising=False)
+    monkeypatch.setattr(hub, "ROUTER_PUSH_CACHE", {
+        "state": {}, "stableUpdate": None, "savedAt": 0.0,
+        "neighborKey": None, "neighborMergedAt": 0.0,
+    })
+    client = hub.app.test_client()
+    payload = {"type": "snapshot", "router": "BE72", "lan_ip": "192.168.5.1"}
+
+    assert client.post("/api/router/push", json=payload).status_code == 200
+    assert len(saves) == 1
+    assert len(merges) == 1
+    assert client.post("/api/router/push", json=payload).status_code == 200
+    assert len(saves) == 1
+    assert len(merges) == 1
+
+    changed = {**payload, "lan_ip": "192.168.5.2"}
+    assert client.post("/api/router/push", json=changed).status_code == 200
+    assert len(saves) == 2
+    assert len(merges) == 1
+
+
+def test_status_refresh_trigger_is_throttled_when_nas_exit_is_missing(monkeypatch):
+    monkeypatch.setattr(hub, "LAST_STATUS_REFRESH_TRIGGER_AT", 0.0)
+    monkeypatch.setattr(hub, "_refresh_status_cache_worker", lambda force=False: None)
+    state = {"nas": {"exitIpv4": "203.0.113.1"}, "hub": {}}
+    hub.trigger_status_refresh_if_needed(state, force=True)
+    first = hub.LAST_STATUS_REFRESH_TRIGGER_AT
+    assert first > 0
+    hub.trigger_status_refresh_if_needed(state, force=True)
+    assert hub.LAST_STATUS_REFRESH_TRIGGER_AT == first
 
 
 class HubSyncApiTests(unittest.TestCase):
@@ -102,6 +207,21 @@ class HubSyncApiTests(unittest.TestCase):
         changes = delta.get_json()["changes"]
         self.assertTrue(any(x["entity"] == "online_device" and x["operation"] == "delete" for x in changes))
         self.assertTrue(any(x["entity"] == "device" and x["operation"] == "upsert" for x in changes))
+
+    def test_snapshot_compacts_nested_event_device_payload(self):
+        previous_events = hub.load_json(hub.EVENTS_FILE, [])
+        self.addCleanup(lambda: hub.save_json(hub.EVENTS_FILE, previous_events))
+        hub.save_json(hub.EVENTS_FILE, [{
+            "id": 1,
+            "type": "device_online",
+            "title": "设备上线",
+            "device": {"mac": "02:00:00:00:00:01", "name": "Phone", "raw": {"large": "x" * 1000}},
+        }])
+        response = self.client.get("/api/sync/snapshot", headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        event = response.get_json()["events"][0]
+        self.assertEqual(event["device"]["name"], "Phone")
+        self.assertNotIn("raw", event["device"])
 
     def test_certificate_expiry_event_is_synced_once_and_visible_in_events(self):
         previous_events = hub.load_json(hub.EVENTS_FILE, [])

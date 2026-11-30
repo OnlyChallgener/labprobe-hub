@@ -955,27 +955,37 @@ class UsageAggregateStore:
                 conn.close()
         return True
 
-    def guard_plans(self, router: Any) -> Dict[str, List[Dict[str, Any]]]:
-        """``uid -> 计划快照``；总览一次读全部，再逐台算生效态。"""
+    def guard_plan_states(self, router: Any) -> Dict[str, Dict[str, Any]]:
+        """Return every cached plan list and its update time in one query."""
         key = router_key(router)
         with self._lock:
             conn = self.connect()
             try:
                 rows = conn.execute(
-                    "SELECT uid, plans_json FROM child_guard_plan_cache WHERE router = ?",
+                    "SELECT uid, plans_json, updated_at FROM child_guard_plan_cache WHERE router = ?",
                     (key,),
                 ).fetchall()
             finally:
                 conn.close()
-        out: Dict[str, List[Dict[str, Any]]] = {}
+        out: Dict[str, Dict[str, Any]] = {}
         for row in rows:
             try:
                 value = json.loads(str(row["plans_json"] or "[]"))
-            except Exception:  # pragma: no cover - 坏 JSON 当成没有缓存
+            except Exception:
                 continue
             if isinstance(value, list):
-                out[str(row["uid"])] = [item for item in value if isinstance(item, dict)]
+                out[str(row["uid"])] = {
+                    "plans": [item for item in value if isinstance(item, dict)],
+                    "updatedAt": int(row["updated_at"] or 0),
+                }
         return out
+
+    def guard_plans(self, router: Any) -> Dict[str, List[Dict[str, Any]]]:
+        """``uid -> 计划快照``；总览一次读全部，再逐台算生效态。"""
+        return {
+            uid: state["plans"]
+            for uid, state in self.guard_plan_states(router).items()
+        }
 
     def guard_plan_snapshot(self, router: Any, uid: Any) -> Optional[List[Dict[str, Any]]]:
         """这台设备最后一次读到的完整计划列表；None = 从没读过。
@@ -987,7 +997,22 @@ class UsageAggregateStore:
         wanted = _guard_uid(uid)
         if not wanted:
             return None
-        return self.guard_plans(key).get(wanted)
+        with self._lock:
+            conn = self.connect()
+            try:
+                row = conn.execute(
+                    "SELECT plans_json FROM child_guard_plan_cache WHERE router = ? AND uid = ?",
+                    (key, wanted),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            return None
+        try:
+            value = json.loads(str(row["plans_json"] or "[]"))
+        except Exception:
+            return None
+        return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else None
 
     def guard_plans_updated_at(self, router: Any, uid: Any) -> int:
         """计划快照的落盘时间；0 = 没有快照。"""

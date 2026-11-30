@@ -270,10 +270,11 @@ class RouterRpcCompatibilitySync:
                 continue
             now = time.monotonic()
             try:
-                if now - self._last_devices >= self.device_interval:
+                if now - self._last_devices >= self.device_interval and getattr(self.hub, "ROUTER_DEVICE_LIVE_SYNC", None) is None:
                     self.sync_devices(force=True)
                     self._last_devices = now
-                if now - self._last_dashboard >= self.dashboard_interval:
+                dashboard_fresh = time.time() - float(getattr(self.hub, "ROUTER_DASHBOARD_CACHE", {}).get("receivedEpoch") or 0.0) < 10.0
+                if now - self._last_dashboard >= self.dashboard_interval and not dashboard_fresh:
                     self.sync_dashboard(force=True)
                     self._last_dashboard = now
                 self._last_error = ""
@@ -333,7 +334,7 @@ class RouterRpcCompatibilitySync:
             device["lastSeenAt"] = self.hub.now_str()
             normalized.append(device)
         normalized = self.hub.attach_hub_local_ipv6_to_nas_devices(normalized, state=state_doc, archive=archive)
-        watched = self.hub.build_watched_devices(normalized)
+        watched = self.hub.build_watched_devices(normalized, archive=archive, state=state_doc)
         updated_at = self.hub.now_str()
         document = {
             "online": normalized,
@@ -583,6 +584,17 @@ class RouterRpcCompatibilitySync:
             if ddns_store is not None:
                 ddns_store.accept_address(payload.get("ddnsAddress"))
             wireguard = payload.get("wireguard")
+            telemetry = payload.get("telemetry")
+            if isinstance(telemetry, dict):
+                epoch = time.time()
+                epoch_ms = int(epoch * 1000)
+                with self.hub.ROUTER_DASHBOARD_LOCK:
+                    self.hub.ROUTER_DASHBOARD_CACHE["telemetry"] = telemetry
+                    self.hub.ROUTER_DASHBOARD_CACHE["telemetryAt"] = self.hub.now_str()
+                    self.hub.ROUTER_DASHBOARD_CACHE["telemetryEpoch"] = epoch
+                engine = getattr(self.hub, "ROUTER_REALTIME", None)
+                if engine is not None and hasattr(engine, "accept_agent_telemetry"):
+                    engine.accept_agent_telemetry(telemetry, epoch_ms)
             if isinstance(wireguard, dict):
                 with self.hub.ROUTER_DASHBOARD_LOCK:
                     self.hub.ROUTER_DASHBOARD_CACHE["wireguard"] = dict(wireguard)

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import shutil
 import sqlite3
 import threading
@@ -89,22 +90,74 @@ class SQLiteStore:
         self.db_path = (db_path or (self.data_dir / "labprobe.db")).resolve()
         self._lock = threading.RLock()
         self._checkpoint_lock = threading.Lock()
+        self._connection_pool = queue.LifoQueue(maxsize=32)
+        self._connection_pool_lock = threading.Lock()
+        self._connection_count = 0
+        self._document_key_cache: Dict[str, str] = {}
+        self._document_key_lock = threading.Lock()
         self.migration_result: Dict[str, Any] = {}
         self._last_revision_prune_at = 0.0
         self._last_checkpoint_at = 0.0
 
-    @contextmanager
-    def connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
+    def _new_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=15,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=15000")
         conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT}")
         conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
+
+    def _acquire_connection(self) -> sqlite3.Connection:
+        try:
+            return self._connection_pool.get_nowait()
+        except queue.Empty:
+            create = False
+            with self._connection_pool_lock:
+                if self._connection_count < 32:
+                    self._connection_count += 1
+                    create = True
+            if create:
+                try:
+                    return self._new_connection()
+                except Exception:
+                    with self._connection_pool_lock:
+                        self._connection_count -= 1
+                    raise
+            return self._connection_pool.get(timeout=15)
+
+    def _release_connection(self, conn: sqlite3.Connection) -> None:
+        if conn.in_transaction:
+            conn.rollback()
+        try:
+            self._connection_pool.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+            with self._connection_pool_lock:
+                self._connection_count -= 1
+
+    @contextmanager
+    def connect(self):
+        conn = self._acquire_connection()
         try:
             yield conn
         finally:
+            self._release_connection(conn)
+
+    def close(self) -> None:
+        while True:
+            try:
+                conn = self._connection_pool.get_nowait()
+            except queue.Empty:
+                break
             conn.close()
+        with self._connection_pool_lock:
+            self._connection_count = 0
 
     def initialize(self) -> Dict[str, Any]:
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -232,11 +285,19 @@ class SQLiteStore:
                 raise RuntimeError(f"SQLite integrity check failed: {result}")
 
     def document_key(self, path: Path) -> str:
-        resolved = path.resolve()
+        raw = os.fspath(path)
+        with self._document_key_lock:
+            cached = self._document_key_cache.get(raw)
+        if cached is not None:
+            return cached
+        resolved = Path(os.path.abspath(raw))
         try:
-            return resolved.relative_to(self.data_dir).as_posix()
+            key = resolved.relative_to(self.data_dir).as_posix()
         except ValueError as exc:
             raise ValueError(f"document path outside DATA_DIR: {resolved}") from exc
+        with self._document_key_lock:
+            self._document_key_cache[raw] = key
+        return key
 
     def load(self, path: Path, default: Any) -> Any:
         key = self.document_key(path)
@@ -248,6 +309,28 @@ class SQLiteStore:
             return json.loads(row["value_json"])
         except Exception:
             return default
+
+    def read_many(self, defaults: Dict[Path, Any]) -> Tuple[Dict[Path, Any], int]:
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            try:
+                revision = self.current_revision(conn)
+                result: Dict[Path, Any] = {}
+                for path, default in defaults.items():
+                    key = self.document_key(path)
+                    row = conn.execute("SELECT value_json FROM documents WHERE key=?", (key,)).fetchone()
+                    if row is None:
+                        result[path] = default
+                        continue
+                    try:
+                        result[path] = json.loads(row["value_json"])
+                    except Exception:
+                        result[path] = default
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return result, revision
 
     @staticmethod
     def _stable_device(item: Any) -> Any:
@@ -278,6 +361,38 @@ class SQLiteStore:
                 continue
             clean[key] = value
         return clean
+
+    @classmethod
+    def _revision_event_payload(cls, item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        blocked = {"raw", "rawData", "debug", "debugInfo", "packetSamples", "history", "samples", "scanResults", "ipv6Records", "ipv6Candidates"}
+
+        def clean(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {key: clean(child) for key, child in value.items() if key not in blocked}
+            if isinstance(value, list):
+                return [clean(child) for child in value[:50]]
+            if isinstance(value, str) and len(value) > 4096:
+                return ""
+            return value
+
+        return clean(item)
+
+    def _event_diff(
+        self,
+        old: Iterable[Any],
+        new: Iterable[Any],
+    ) -> List[Tuple[str, str, str, Any]]:
+        old_map = {self._row_key(item, str(index)): item for index, item in enumerate(old or []) if isinstance(item, dict)}
+        new_map = {self._row_key(item, str(index)): item for index, item in enumerate(new or []) if isinstance(item, dict)}
+        changes: List[Tuple[str, str, str, Any]] = []
+        for key, value in new_map.items():
+            if old_map.get(key) != value:
+                changes.append(("event", "upsert", key, self._revision_event_payload(value)))
+        for key in old_map.keys() - new_map.keys():
+            changes.append(("event", "delete", key, None))
+        return changes
 
     @classmethod
     def _stable_status(cls, value: Any, *, root: bool = True) -> Any:
@@ -340,11 +455,11 @@ class SQLiteStore:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute("SELECT value_json FROM documents WHERE key=?", (key,)).fetchone()
-                old = json.loads(row["value_json"]) if row else None
                 if row is not None and row["value_json"] == encoded:
                     conn.execute("COMMIT")
                     revision = self.current_revision(conn)
                 else:
+                    old = json.loads(row["value_json"]) if row else None
                     conn.execute(
                         "INSERT INTO documents(key,value_json,updated_at) VALUES(?,?,?) "
                         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
@@ -425,7 +540,7 @@ class SQLiteStore:
                 + meta_changes
             )
         if key == "events.json":
-            return self._list_diff("event", old if isinstance(old, list) else [], new if isinstance(new, list) else [])
+            return self._event_diff(old if isinstance(old, list) else [], new if isinstance(new, list) else [])
         if key == "state.json":
             if self._stable_status(old) == self._stable_status(new):
                 return []

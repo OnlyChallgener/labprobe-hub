@@ -275,6 +275,7 @@ class DurableDeviceHistory:
             for mac, dev in current_online.items():
                 if mac not in previous_online:
                     self._add_transition_event("device_online", dev, stamp)
+            offline_archive: List[Dict[str, Any]] = []
             for mac, old in previous_online.items():
                 if mac in current_online:
                     continue
@@ -293,7 +294,10 @@ class DurableDeviceHistory:
                 ) or self.hub.human_duration(offline["todayOnlineDurationSec"])
                 offline["todayOnlineDate"] = _clean(self.hub, old.get("todayOnlineDate")) or now.date().isoformat()
                 self._add_transition_event("device_offline", offline, stamp, old)
-                self.hub.archive_device_snapshot(offline)
+                offline_archive.append(offline)
+
+            if offline_archive:
+                self.hub.archive_device_snapshots(offline_archive)
 
             archive_interval = getattr(self.hub, "DEVICE_ARCHIVE_WRITE_INTERVAL_SEC", 60)
             if time.time() - _integer(state_doc.get("deviceArchiveUpdatedAt")) >= archive_interval:
@@ -305,7 +309,7 @@ class DurableDeviceHistory:
                 self.hub.archive_device_snapshots(hydrated)
                 state_doc["deviceArchiveUpdatedAt"] = int(time.time())
 
-            watched = self.hub.build_watched_devices(hydrated)
+            watched = self.hub.build_watched_devices(hydrated, archive=archive, state=state_doc)
             devices_state = {
                 "source": "labrelay_durable_snapshot",
                 "updatedAt": stamp,

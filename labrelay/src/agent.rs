@@ -234,6 +234,32 @@ fn http_client() -> Result<Client> {
         .build()?)
 }
 
+async fn response_json(response: reqwest::Response) -> Result<Value> {
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if status.is_success() {
+        return Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"ok": true})));
+    }
+    bail!("HTTP {}: {}", status, text.chars().take(160).collect::<String>())
+}
+
+async fn post_json_once(
+    client: &Client,
+    config: &AgentConfig,
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    let url = format!("{}{}", config.hub_url.trim_end_matches('/'), path);
+    let response = client
+        .post(&url)
+        .header("X-LabProbe-Token", &config.hook_token)
+        .json(body)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await?;
+    response_json(response).await
+}
+
 async fn post_json(
     client: &Client,
     config: &AgentConfig,
@@ -252,19 +278,35 @@ async fn post_json(
         {
             Ok(response) => {
                 let status = response.status();
-                let text = response.text().await.unwrap_or_default();
                 if status.is_success() {
-                    return Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"ok": true})));
+                    return response_json(response).await;
                 }
-                last = Some(anyhow!(
-                    "HTTP {}: {}",
-                    status,
-                    text.chars().take(160).collect::<String>()
-                ));
+                let permanent = status.is_client_error()
+                    && status != reqwest::StatusCode::TOO_MANY_REQUESTS;
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1 << attempt)
+                    .min(30);
+                let text = response.text().await.unwrap_or_default();
+                last = Some(anyhow!("HTTP {}: {}", status, text.chars().take(160).collect::<String>()));
+                if permanent {
+                    return Err(last.unwrap());
+                }
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    if attempt < 2 {
+                        sleep(Duration::from_secs(retry_after + attempt)).await;
+                    }
+                    continue;
+                }
             }
             Err(error) => last = Some(error.into()),
         }
-        sleep(Duration::from_secs(1 << attempt)).await;
+        if attempt < 2 {
+            sleep(Duration::from_secs(1 << attempt)).await;
+        }
     }
     Err(last.unwrap_or_else(|| anyhow!("request failed")))
 }
@@ -307,7 +349,7 @@ async fn report_agent_status(
             "wanIds": [],
         })
     });
-    post_json(
+    post_json_once(
         client,
         config,
         "/api/router/agent/status",
@@ -765,6 +807,9 @@ fn validate_fast_telemetry(fast: &Value) -> Result<()> {
     {
         bail!("router fast CPU, memory or uptime is missing or invalid");
     }
+    if cpu == Some(0.0) && memory == Some(0.0) && uptime == Some(0.0) {
+        bail!("router fast returned an all-zero placeholder");
+    }
     Ok(())
 }
 
@@ -802,7 +847,20 @@ fn fast_telemetry_with_local_fallback(
             "session_ipv4",
         ],
     );
-    if missing_upload || missing_download || missing_ipv4 {
+    let missing_ipv6 = !has_numeric_metric(
+        wan,
+        &[
+            "ipv6_connection_count",
+            "ipv6_session_count",
+            "ipv6_connections",
+            "ipv6_sessions",
+            "v6_connection_count",
+            "v6_session_count",
+            "connection_ipv6",
+            "session_ipv6",
+        ],
+    );
+    if missing_upload || missing_download || missing_ipv4 || missing_ipv6 {
         let local = local_telemetry_payload(config, state);
         let fallback = &local["telemetry"];
         if missing_upload {
@@ -823,6 +881,9 @@ fn fast_telemetry_with_local_fallback(
         }
         if missing_ipv4 {
             telemetry["connections"]["ipv4"] = fallback["connections"]["ipv4"].clone();
+        }
+        if missing_ipv6 {
+            telemetry["connections"]["ipv6"] = fallback["connections"]["ipv6"].clone();
         }
     }
     telemetry
@@ -891,6 +952,7 @@ async fn publish_fast_dashboard(
         ))
         .header("X-LabProbe-Token", &config.hook_token)
         .json(payload)
+        .timeout(Duration::from_secs(4))
         .send()
         .await?;
     if !response.status().is_success() {
@@ -1274,6 +1336,13 @@ fn parse_local_connection_counts(raw: &str) -> (u64, u64) {
     (ipv4, ipv6)
 }
 
+fn parse_local_ipv6_connection_count(raw: &str) -> Option<u64> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(raw.lines().filter(|line| line.contains("ipv6")).count() as u64)
+}
+
 fn wan_rate_bps(current_bytes: u64, previous_bytes: u64, elapsed_seconds: u64) -> u64 {
     current_bytes
         .saturating_sub(previous_bytes)
@@ -1285,11 +1354,13 @@ fn local_telemetry_payload(config: &AgentConfig, state: &mut AgentState) -> Valu
     let now = now_epoch();
     let cpu = fs::read_to_string("/proc/stat")
         .ok()
-        .and_then(|raw| parse_local_cpu_percent(&raw, state.local_cpu_busy, state.local_cpu_total))
-        .map(|(percent, busy, total)| {
+        .and_then(|raw| {
+            let first = state.local_cpu_total == 0;
+            let (percent, busy, total) =
+                parse_local_cpu_percent(&raw, state.local_cpu_busy, state.local_cpu_total)?;
             state.local_cpu_busy = busy;
             state.local_cpu_total = total;
-            percent
+            (!first).then_some(percent)
         });
     let memory = fs::read_to_string("/proc/meminfo")
         .ok()
@@ -1305,28 +1376,27 @@ fn local_telemetry_payload(config: &AgentConfig, state: &mut AgentState) -> Valu
         .and_then(|raw| parse_wan_counters(&raw))
         .map(|(_, rx, tx)| {
             let dt = now.saturating_sub(state.local_rate_at);
-            let rates = if state.local_rate_at == 0 || dt == 0 {
-                (0u64, 0u64)
-            } else {
-                (
-                    wan_rate_bps(rx, state.local_wan_rx, dt),
-                    wan_rate_bps(tx, state.local_wan_tx, dt),
-                )
-            };
+            let mut value = json!({
+                "totalDownloadBytes": rx,
+                "totalUploadBytes": tx,
+            });
+            if state.local_rate_at != 0 && dt > 0 {
+                value["downloadBps"] = json!(wan_rate_bps(rx, state.local_wan_rx, dt));
+                value["uploadBps"] = json!(wan_rate_bps(tx, state.local_wan_tx, dt));
+            }
             state.local_wan_rx = rx;
             state.local_wan_tx = tx;
             state.local_rate_at = now;
-            json!({
-                "downloadBps": rates.0,
-                "uploadBps": rates.1,
-                "totalDownloadBytes": rx,
-                "totalUploadBytes": tx,
-            })
+            value
         });
+    let ipv6_conntrack = fs::read_to_string("/proc/net/nf_conntrack")
+        .ok()
+        .and_then(|raw| parse_local_ipv6_connection_count(&raw));
     let connections = fs::read_to_string("/proc/net/sniffer_flow_full")
         .ok()
         .map(|raw| {
             let (ipv4, ipv6) = parse_local_connection_counts(&raw);
+            let ipv6 = ipv6_conntrack.unwrap_or(ipv6);
             if config.router_name.to_ascii_lowercase().contains("be50") {
                 json!({ "ipv4": ipv4 })
             } else {
@@ -2219,14 +2289,14 @@ async fn sync_router_dashboard(
         force,
     )
     .await?;
-    let response = post_json(client, config, "/api/router/dashboard/push", &payload).await?;
+    let response = post_json_once(client, config, "/api/router/dashboard/push", &payload).await?;
     let requested = response
         .get("refreshNonce")
         .and_then(Value::as_u64)
         .unwrap_or(0);
     if requested > state.last_dashboard_refresh_nonce {
         let full = collect_dashboard_payload(config, state, true, requested, force).await?;
-        post_json(client, config, "/api/router/dashboard/push", &full).await?;
+        post_json_once(client, config, "/api/router/dashboard/push", &full).await?;
         state.last_dashboard_refresh_nonce = requested;
     }
     let credentials_requested = response
@@ -2617,7 +2687,7 @@ async fn flush_device_events(client: &Client, config: &AgentConfig, state: &mut 
     let pending = std::mem::take(&mut state.pending_events);
     let mut retry = Vec::new();
     for body in pending {
-        if let Err(error) = post_json(client, config, "/api/router/push", &body).await {
+        if let Err(error) = post_json_once(client, config, "/api/router/push", &body).await {
             let event = body
                 .get("event")
                 .and_then(Value::as_str)
@@ -3331,7 +3401,7 @@ async fn sync_tcp_session_test(client: &Client, config: &AgentConfig) -> Result<
             .map(|id| !id.is_empty())
             .unwrap_or(false)
         {
-            post_json(
+            post_json_once(
                 client,
                 config,
                 "/api/router/tcp-session-test/status",
@@ -3353,9 +3423,9 @@ async fn agent_cycle(client: &Client, config: &AgentConfig, state: &mut AgentSta
         }
     };
     queue_device_events(state, &user_list);
-    post_json(client, config, "/hook/ruijie/devices", &user_list).await?;
+    post_json_once(client, config, "/hook/ruijie/devices", &user_list).await?;
     flush_device_events(client, config, state).await;
-    post_json(client, config, "/api/router/push", &router_snapshot(config)).await?;
+    post_json_once(client, config, "/api/router/push", &router_snapshot(config)).await?;
     state.last_success_at = now_epoch();
     state.update_state = "idle".into();
     state.update_message.clear();
@@ -3772,11 +3842,12 @@ mod local_telemetry_tests {
 
     #[test]
     fn fast_schema_accepts_real_zero_but_rejects_missing_metrics() {
-        assert!(validate_fast_telemetry(&json!({"cpu_usage":0,"memutil":0,"runtime":0})).is_ok());
+        assert!(validate_fast_telemetry(&json!({"cpu_usage":0,"memutil":0,"runtime":123})).is_ok());
         assert!(validate_fast_telemetry(
             &json!({"cpuutil":"12.5%","memutil":"68","runtime":"123"})
         )
         .is_ok());
+        assert!(validate_fast_telemetry(&json!({"cpu_usage":0,"memutil":0,"runtime":0})).is_err());
         for payload in [
             Value::Null,
             json!({}),
@@ -4083,5 +4154,12 @@ mod local_telemetry_tests {
     #[test]
     fn connection_counts_split_v4_and_v6_flows() {
         assert_eq!(parse_local_connection_counts(FLOWS), (2, 1));
+    }
+
+    #[test]
+    fn conntrack_ipv6_count_uses_real_kernel_tuple_shape() {
+        let raw = "ipv4 2 tcp 6 100 src=192.0.2.1 dst=192.0.2.2\nipv6 47 tcp 6 100 src=2001:db8::1 dst=2001:db8::2\nipv6 47 udp 17 30 src=2001:db8::3 dst=2001:db8::4\n";
+        assert_eq!(parse_local_ipv6_connection_count(raw), Some(2));
+        assert_eq!(parse_local_ipv6_connection_count(""), None);
     }
 }

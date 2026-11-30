@@ -4,13 +4,13 @@
 simulate_rdpi_traffic.py
 
 DPI Traffic Simulation Tool.
-Executes on the NAS (192.168.5.46) to generate synthetic application traffic matching
-router RDPI rules (e.g. 王者荣耀, 微信, or custom hex payload) through the router
-gateway (192.168.5.1), then checks router /proc/flow_audit and /proc/net/sniffer_flow
+Executes on the NAS to generate synthetic application traffic matching
+router RDPI rules, then checks router flow audit and sniffer tables
 to verify detection.
 """
 
 import argparse
+import os
 import sys
 import time
 import paramiko
@@ -23,15 +23,15 @@ RSAKey.HASHES["ssh-rsa"] = hashes.SHA1
 Transport._key_info["ssh-rsa"] = RSAKey
 Transport._preferred_keys = ("ssh-rsa", "rsa-sha2-512", "rsa-sha2-256", "ssh-ed25519")
 
-ROUTER_HOST = "111.23.167.108"
-ROUTER_PORT = 13512
-ROUTER_USER = "root"
-ROUTER_PASS = "Re238950"
+ROUTER_HOST = os.environ.get("LABPROBE_ROUTER_HOST", "")
+ROUTER_PORT = int(os.environ.get("LABPROBE_ROUTER_PORT", "22"))
+ROUTER_USER = os.environ.get("LABPROBE_ROUTER_USER", "")
+ROUTER_PASS = os.environ.get("LABPROBE_ROUTER_PASSWORD", "")
 
-NAS_HOST = "192.168.5.46"
-NAS_PORT = 2122
-NAS_USER = "18617143092"
-NAS_PASS = "Tj19950115"
+NAS_HOST = os.environ.get("LABPROBE_NAS_HOST", "")
+NAS_PORT = int(os.environ.get("LABPROBE_NAS_PORT", "22"))
+NAS_USER = os.environ.get("LABPROBE_NAS_USER", "")
+NAS_PASS = os.environ.get("LABPROBE_NAS_PASSWORD", "")
 
 PRESETS = {
     "wangzhe_udp": {

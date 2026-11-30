@@ -442,7 +442,7 @@ def test_full_device_snapshot_publishes_raw_rate_without_hub_smoothing():
         load_json=lambda path, default: dict(default),
         now_str=lambda: "2026-11-24 12:00:00",
         hydrate_device_with_archive=lambda device, archive, state=None: dict(device),
-        attach_hub_local_ipv6_to_nas_devices=lambda rows: rows,
+        attach_hub_local_ipv6_to_nas_devices=lambda rows, **kwargs: rows,
         human_duration=lambda seconds: f"{seconds}s",
     )
     sync = RouterDeviceLiveSync(hub, client=None, start=False)
@@ -472,7 +472,7 @@ def test_full_device_snapshot_omits_unknown_rates_instead_of_zero():
         load_json=lambda path, default: dict(default),
         now_str=lambda: "2026-11-24 12:00:00",
         hydrate_device_with_archive=lambda device, archive, state=None: dict(device),
-        attach_hub_local_ipv6_to_nas_devices=lambda rows: rows,
+        attach_hub_local_ipv6_to_nas_devices=lambda rows, **kwargs: rows,
         human_duration=lambda seconds: f"{seconds}s",
     )
     sync = RouterDeviceLiveSync(hub, client=None, start=False)

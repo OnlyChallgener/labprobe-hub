@@ -9,9 +9,9 @@
 
 | 组件 | 版本 | 源码依据 |
 | --- | --- | --- |
-| LabProbeHub | 0.14.11 | NAS 当前运行容器导出的 96 个 Python 文件 |
-| 公共 LabRelay | 0.2.83 | 与 BE72 当前运行 ARM64 二进制哈希一致的本地源码工作树 |
-| LabProbeApp | 0.14.16 / versionCode 360 | App 集成提交 `75220f1a` |
+| LabProbeHub | 0.14.24 | NAS 当前运行容器导出的 Python 文件 |
+| 公共 LabRelay | 0.2.86 | BE72 当前运行 ARM64 二进制对应源码 |
+| LabProbeApp | 0.14.19 / versionCode 363 | 当前 P0 修复工作树 |
 
 Hub 线上文件清单及 SHA-256 见 `docs/review/live-source-manifest-20261130.json`。
 Relay 运行二进制 SHA-256 为 `86c9b46913bf6c5ec9f9d1ee76eec5f67d693feec6da625f21ef035e1de5ea15`，与本地构建产物一致；源码修改时间早于二进制构建时间。
@@ -64,6 +64,32 @@ Relay 运行二进制 SHA-256 为 `86c9b46913bf6c5ec9f9d1ee76eec5f67d693feec6da6
 - 使用 `/r/<routerId>` 后路由错误消失。
 - WebSocket 服务端握手、首帧和 25 秒 ping/pong 使用与 App 相同的 OkHttp 4.12.0 验证通过。
 - 上述结果只证明实时链路可用，不表示 App 登录及业务初始化已恢复。
+
+### 3.6 0.14.23–0.14.24：归档压缩与低价值轮询收敛
+
+- py-spy 定位到 `device_archive.json` 实际为 90,126,503 字节；377 条 IPv6 记录的 `source` 字段异常膨胀到约 65 KB/条，5 秒设备同步和 Relay push 反复解析整份档案。
+- `normalize_ipv6_records()` 现在限制 `source=128`、`state=32`、`dev=64`；`load_device_archive()` 对旧档案执行一次压缩，`save_device_archive()` 阻止再次写入膨胀记录。
+- BE72 现场档案已从 90,126,503 字节压到 174,244 字节，377 条记录全部保留；Hub 数据库文档总量从约 155 MB 降到约 57 MB。
+- STUN 原生映射/防火墙绑定只在内容变化时写库；Agent 心跳触发的原生规则对账限制为 15 秒一次，避免每个状态帧都读库、RPC 和更新 WireGuard。
+- 现场 CPU 由约 115% 降到分钟级平均约 18%–22%，最低约 5%；BE72 工作进程 30 秒采样平均约 16.3%，仍未达到空闲 <5%、正常采集 <15% 的验收目标，P0 不关闭。
+- 0.14.24 热更新后最近 5 分钟 nginx 499 为 0；此前 0.14.23 为 10 次/5 分钟。
+- 0.14.23/0.14.24 均采用备份、编译校验、重启、健康检查和失败回滚脚本热更新。
+
+### 3.7 Relay 0.2.85–0.2.86 与 IPv6 连接数
+
+- 0.2.85 增加 `/proc/net/nf_conntrack` IPv6 计数回退，但现场仍为 0。
+- 进一步定位到原生 `fast` 帧合成只回填 IPv4，`telemetry_from_fast()` 先把缺失 IPv6 固定为 0，本地 conntrack 值没有进入最终 payload。
+- 0.2.86 同时检测缺失 IPv4/IPv6 并分别回填；BE50 仍在出口移除 IPv6 能力字段。
+- BE72 真实 IPv6 下载期间，`ipv6Connections` 从 23 变化到 62，IPv4 同期从 110 变化到 97；`connectionsEpochMs` 同步推进。
+- 升级脚本在 Hub 已成功下发命令和安装脚本后，不再因一次瞬时 `test-hub` 失败误回滚；0.2.86 现场升级状态为 `ready`。
+
+### 3.8 App 0.14.19 实时展示修复
+
+- 网速展示保持 1 秒平滑节奏；趋势记录改为读取 `renderRouter()` 同一份显示值。
+- 修复趋势首点因 `Long.MIN_VALUE` 溢出被丢弃的真实缺陷；15 分钟保留窗口在 1 Hz 下最多 901 点。
+- 相同 `sampleEpochMs` 下允许新的 `connectionsEpochMs`、`slowEpochMs` 更新连接数和慢字段，不伪造 Fast 新样本。
+- IPv4/IPv6 会话未知或过期记为 `-1`，UI 显示 `--`；BE50 不支持 IPv6 时显示“不支持”。
+- 聚焦 12 项与全量 863 项单元测试通过，Debug APK 构建成功；当前 ADB 无可用设备，未完成真机 UI 验收。
 
 ## 4. 现场性能取证摘要（已脱敏）
 

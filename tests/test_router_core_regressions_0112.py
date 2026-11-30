@@ -11,7 +11,7 @@ from router_core.driver.reyee import ReyeeEWebDriver
 from router_core.driver.reyee_rpc import ReyeeRpcClient
 from router_core.realtime.router_realtime import RouterRealtimeEngine
 from router_rpc import EncryptedRouterConfigStore
-from router_ws_patch import RouterWebSocketMonitor, normalize_fast_message
+from router_ws_patch import RouterWebSocketMonitor, normalize_fast_message, normalize_wan_fast_message
 
 
 def _rpc_mock() -> MagicMock:
@@ -69,6 +69,35 @@ def test_be72_fast_frame_keeps_both_radio_temperatures_in_core_wss():
     assert payload["temperatureC"] == 52.0
     assert payload["temperature2gC"] == 47.5
     assert payload["temperature5gC"] == 50.25
+
+
+def test_be72_wan_fast_frame_restores_rates_and_per_wan_rows():
+    message = {
+        "type": "wan_fast",
+        "data": {
+            "metric": "port_bytes",
+            "interval_ms": 200,
+            "wan": {"active": True, "available": True, "up": "100", "down": "200"},
+            "wan1": {"active": False, "available": False},
+            "wans": {"up": "100", "down": "200"},
+        },
+    }
+    sample = normalize_wan_fast_message(message)
+    assert sample["uploadBps"] == 4000
+    assert sample["downloadBps"] == 8000
+    assert sample["wans"] == [{"wanId": "wan", "active": True, "uploadBps": 4000, "downloadBps": 8000}]
+
+    engine = RouterRealtimeEngine()
+    frames = []
+    engine.subscribe(frames.append)
+    monitor = RouterWebSocketMonitor(SimpleNamespace(), SimpleNamespace(debug=lambda *_args, **_kwargs: None))
+    monitor.set_fast_handler(engine.accept_router_fast)
+    monitor._dispatch_message(message)
+    payload = json.loads(frames[-1])["data"]
+    assert payload["source"] == "router_eweb_ws_fast"
+    assert payload["uploadBps"] == 4000
+    assert payload["downloadBps"] == 8000
+    assert payload["wans"][0]["wanId"] == "wan"
 
 
 def test_be72_fractional_percentages_and_slow_frame_reach_core_wss():

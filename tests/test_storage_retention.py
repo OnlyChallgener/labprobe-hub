@@ -24,6 +24,7 @@ class SQLiteRetentionTests(unittest.TestCase):
     def test_runtime_documents_do_not_create_revisions(self):
         temp, store, data = self.make_store()
         self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
         baseline = self.revision_count(store)
         for idx in range(5):
             store.save(data / "device_archive.json", {"mac": {"rssi": -40 - idx}})
@@ -35,6 +36,7 @@ class SQLiteRetentionTests(unittest.TestCase):
     def test_device_metrics_do_not_create_revisions_but_identity_changes_do(self):
         temp, store, data = self.make_store()
         self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
         first = {
             "onlineDeviceCount": 1,
             "total": 1,
@@ -59,6 +61,7 @@ class SQLiteRetentionTests(unittest.TestCase):
     def test_status_timestamps_and_embedded_device_metrics_do_not_create_revisions(self):
         temp, store, data = self.make_store()
         self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
         first = {
             "updatedAt": "2026-07-20 10:00:00",
             "router": {"wanIpv6": "2400::1", "devicesUpdatedAt": "2026-07-20 10:00:00"},
@@ -83,6 +86,7 @@ class SQLiteRetentionTests(unittest.TestCase):
     def test_concurrent_saves_are_serialized_by_sqlite_without_lost_updates(self):
         temp, store, data = self.make_store()
         self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
         path = data / "settings.json"
         baseline = self.revision_count(store)
 
@@ -96,9 +100,47 @@ class SQLiteRetentionTests(unittest.TestCase):
         self.assertEqual(self.revision_count(store), baseline + 80)
         self.assertIn(store.load(path, {})["value"], range(80))
 
+    def test_connections_are_reused_and_unchanged_save_skips_json_decode(self):
+        temp, store, data = self.make_store()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
+        path = data / "settings.json"
+        value = {"keep": True}
+        store.save(path, value)
+        with store.connect() as first:
+            first_id = id(first)
+        with store.connect() as second:
+            self.assertEqual(id(second), first_id)
+        with patch.object(labprobe_storage.json, "loads", side_effect=AssertionError("unchanged document decoded")):
+            store.save(path, value)
+
+    def test_read_many_returns_documents_and_revision_from_one_connection(self):
+        temp, store, data = self.make_store()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
+        state_path = data / "state.json"
+        events_path = data / "events.json"
+        store.save(state_path, {"router": {"name": "BE72"}})
+        store.save(events_path, [{"id": 1, "type": "test"}])
+        documents, revision = store.read_many({state_path: {}, events_path: []})
+        self.assertEqual(documents[state_path], {"router": {"name": "BE72"}})
+        self.assertEqual(documents[events_path], [{"id": 1, "type": "test"}])
+        self.assertEqual(revision, store.revision_info()["revision"])
+
+    def test_event_revision_payload_drops_nested_raw_diagnostics(self):
+        temp, store, data = self.make_store()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
+        path = data / "events.json"
+        store.save(path, [{"id": 1, "type": "device_online", "device": {"mac": "02:00:00:00:00:01", "raw": {"large": "x" * 1000}}}])
+        changes = store.changes_since(0)["changes"]
+        event = next(change for change in changes if change["entity"] == "event")
+        self.assertNotIn("raw", event["payload"]["device"])
+
     def test_load_does_not_wait_for_document_write_lock(self):
         temp, store, data = self.make_store()
         self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
         path = data / "settings.json"
         store.save(path, {"keep": True})
         entered = threading.Event()
@@ -131,6 +173,7 @@ class SQLiteRetentionTests(unittest.TestCase):
     def test_checkpoint_runs_without_document_lock(self):
         temp, store, data = self.make_store()
         self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
         called = []
 
         def checkpoint():
@@ -144,6 +187,7 @@ class SQLiteRetentionTests(unittest.TestCase):
     def test_revision_row_cap_requests_full_sync_for_old_cursor(self):
         temp, store, data = self.make_store()
         self.addCleanup(temp.cleanup)
+        self.addCleanup(store.close)
         old_max = labprobe_storage.REVISION_MAX_ROWS
         old_interval = labprobe_storage.REVISION_PRUNE_INTERVAL_SEC
         labprobe_storage.REVISION_MAX_ROWS = 500

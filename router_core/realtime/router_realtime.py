@@ -225,6 +225,9 @@ class RouterRealtimeEngine:
         self._latest_devices_frame: Optional[Dict[str, Any]] = None
         self._router_sequence = 0
         self._last_heartbeat_at = time.time()
+        self._last_fast_epoch_ms = 0
+        self._last_fast_fields: Set[str] = set()
+        self._last_agent_epoch_ms = 0
 
     def subscribe(self, callback: Callable[[str], None]) -> None:
         """Subscribes an authenticated client callback to broadcast frames."""
@@ -311,15 +314,33 @@ class RouterRealtimeEngine:
         """
         if not isinstance(telemetry, dict):
             return
-        with self._lock:
-            data = dict((self._latest_router_frame or {}).get("data") or {})
-        source = str(data.get("source") or "")
-        epoch_ms = _integer(data.get("sampleEpochMs"), 0)
-        if source.startswith("router_eweb_ws") and epoch_ms and \
-                int(time.time() * 1000) - epoch_ms < int(self.AGENT_TELEMETRY_TAKEOVER_SECONDS * 1000):
-            return
         sample = self.flatten_agent_telemetry(telemetry)
         if not sample:
+            return
+        with self._lock:
+            last_fast_epoch_ms = self._last_fast_epoch_ms
+        if last_fast_epoch_ms and int(time.time() * 1000) - last_fast_epoch_ms < \
+                int(self.AGENT_TELEMETRY_TAKEOVER_SECONDS * 1000):
+            with self._lock:
+                current = dict((self._latest_router_frame or {}).get("data") or {})
+                fast_fields = set(self._last_fast_fields)
+                updates = {key: value for key, value in sample.items() if key not in fast_fields}
+                if not updates:
+                    return
+                current.update(updates)
+                now_ms = int(time.time() * 1000)
+                current["sampleAgeMs"] = max(0, now_ms - _integer(current.get("sampleEpochMs"), 0))
+                current["agentEpochMs"] = _sample_epoch_ms(sample_epoch_ms)
+                self._last_agent_epoch_ms = current["agentEpochMs"]
+                if any(key in updates for key in (
+                    "ipv4Connections", "ipv6Connections", "ipv4HalfConnections",
+                    "ipv6HalfConnections", "cps",
+                )):
+                    current["connectionsEpochMs"] = current["agentEpochMs"]
+                self._router_sequence += 1
+                current["sequence"] = self._router_sequence
+                frame = {"type": "router", "data": current}
+            self.broadcast(frame)
             return
         self._accept_router_sample(sample, sample_epoch_ms, "agent_dashboard_push")
 
@@ -343,6 +364,8 @@ class RouterRealtimeEngine:
             if key in sample:
                 normalized[key] = _number(sample.get(key))
         epoch_ms = _sample_epoch_ms(sample_epoch_ms)
+        is_slow = source == "router_eweb_ws_slow"
+        slow_epoch_ms = epoch_ms if is_slow else 0
         if "wans" in sample:
             rows = _copy_wan_rows(sample.get("wans"))
             for row in rows:
@@ -356,6 +379,11 @@ class RouterRealtimeEngine:
             previous_epoch_ms = _integer(previous.get("sampleEpochMs"), 0)
             if epoch_ms and previous_epoch_ms and epoch_ms < previous_epoch_ms:
                 return
+            if is_slow and previous_epoch_ms:
+                epoch_ms = previous_epoch_ms
+            if source == "router_eweb_ws_fast":
+                self._last_fast_epoch_ms = epoch_ms
+                self._last_fast_fields.update(normalized.keys())
             merged = {
                 key: value
                 for key, value in previous.items()
@@ -376,11 +404,27 @@ class RouterRealtimeEngine:
             "sampleEpochMs": epoch_ms,
             "sampleAgeMs": max(0, int(time.time() * 1000) - epoch_ms),
             "sequence": sequence,
-            "source": source,
+            "source": previous_source if is_slow and previous_source else source,
             "stale": False,
             **merged,
             "error": "",
         }
+        for key in ("fastEpochMs", "agentEpochMs", "connectionsEpochMs", "slowEpochMs", "slowSource"):
+            if key in previous:
+                payload[key] = previous[key]
+        if source == "router_eweb_ws_fast":
+            payload["fastEpochMs"] = epoch_ms
+        if source == "agent_dashboard_push":
+            payload["agentEpochMs"] = epoch_ms
+            self._last_agent_epoch_ms = epoch_ms
+            if any(key in normalized for key in (
+                "ipv4Connections", "ipv6Connections", "ipv4HalfConnections",
+                "ipv6HalfConnections", "cps",
+            )):
+                payload["connectionsEpochMs"] = epoch_ms
+        if is_slow:
+            payload["slowEpochMs"] = slow_epoch_ms
+            payload["slowSource"] = source
         self.broadcast({"type": "router", "data": payload})
 
     def accept_devices_realtime(

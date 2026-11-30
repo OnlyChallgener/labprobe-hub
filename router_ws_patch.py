@@ -24,7 +24,7 @@ from router_capabilities import firmware_features, router_firmware_identity
 from router_core.wan_telemetry import canonical_wan_rows, normalize_wan_telemetry
 
 
-WS_MESSAGE_TYPES = {"static", "slow", "fast", "recent_wan", "daily_wan", "ping"}
+WS_MESSAGE_TYPES = {"static", "slow", "fast", "wan_fast", "recent_wan", "daily_wan", "ping"}
 FAST_START_GRACE_SECONDS = 8.0
 FAST_STALL_SECONDS = 8.0
 FAST_SOCKET_POLL_SECONDS = 1.0
@@ -234,6 +234,60 @@ def normalize_fast_message(message: Dict[str, Any]) -> Dict[str, Any]:
     return sample
 
 
+def _wan_fast_bps(value: Any, interval_ms: float) -> Any:
+    number = _number(value)
+    if number is _MISSING or interval_ms <= 0:
+        return _MISSING
+    return max(0, int(number * 1000.0 / interval_ms * 8.0))
+
+
+def normalize_wan_fast_message(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert firmware ``wan_fast`` port-byte deltas to the APP bits/s contract."""
+    if not isinstance(message, dict):
+        return {}
+    root = _message_payload(message)
+    if not isinstance(root, dict):
+        return {}
+    interval = _number(root.get("interval_ms"))
+    if interval is _MISSING or interval <= 0:
+        aggregate = root.get("wans") if isinstance(root.get("wans"), dict) else root.get("wan")
+        interval = _number(aggregate.get("interval_ms")) if isinstance(aggregate, dict) else _MISSING
+    if interval is _MISSING or interval <= 0:
+        interval = 1000.0
+
+    rows = []
+    for key, value in root.items():
+        if not key.startswith("wan") or key == "wans" or not isinstance(value, dict):
+            continue
+        row_interval = _number(value.get("interval_ms"))
+        if row_interval is _MISSING or row_interval <= 0:
+            row_interval = interval
+        upload = _wan_fast_bps(value.get("up"), row_interval)
+        download = _wan_fast_bps(value.get("down"), row_interval)
+        if upload is _MISSING and download is _MISSING:
+            continue
+        row = {"wanId": key, "active": bool(value.get("active", True))}
+        if upload is not _MISSING:
+            row["uploadBps"] = upload
+        if download is not _MISSING:
+            row["downloadBps"] = download
+        rows.append(row)
+
+    aggregate = root.get("wans") if isinstance(root.get("wans"), dict) else root.get("wan")
+    if not isinstance(aggregate, dict):
+        aggregate = root
+    sample: Dict[str, Any] = {}
+    upload = _wan_fast_bps(aggregate.get("up"), interval)
+    download = _wan_fast_bps(aggregate.get("down"), interval)
+    if upload is not _MISSING:
+        sample["uploadBps"] = upload
+    if download is not _MISSING:
+        sample["downloadBps"] = download
+    if rows:
+        sample["wans"] = rows
+    return sample
+
+
 def normalize_slow_message(message: Dict[str, Any]) -> Dict[str, Any]:
     """Extract slow periodic metrics (storage, uptime, device count) from eWeb slow frame.
 
@@ -435,11 +489,11 @@ class RouterWebSocketMonitor:
             self._message_at[message_type] = now
             self._last_message_at = now
 
-    def _store_fast(self, message: Dict[str, Any], sample: Dict[str, Any], epoch_ms: int) -> None:
+    def _store_fast(self, message: Dict[str, Any], sample: Dict[str, Any], epoch_ms: int, message_type: str = "fast") -> None:
         now = time.time()
         with self._lock:
-            self._messages["fast"] = message
-            self._message_at["fast"] = now
+            self._messages[message_type] = message
+            self._message_at[message_type] = now
             self._last_message_at = now
             self._last_fast_at = now
             if sample:
@@ -454,13 +508,13 @@ class RouterWebSocketMonitor:
             return
         if self._is_auth_invalid(message):
             raise RouterWebSocketAuthExpired("router websocket authentication rejected")
-        if message_type == "fast":
+        if message_type in {"fast", "wan_fast"}:
             epoch_ms = int(time.time() * 1000)
-            sample = normalize_fast_message(message)
+            sample = normalize_wan_fast_message(message) if message_type == "wan_fast" else normalize_fast_message(message)
             for row in sample.get("wans", []):
                 if isinstance(row, dict):
                     row.setdefault("trafficObservedAt", epoch_ms // 1000)
-            self._store_fast(message, sample, epoch_ms)
+            self._store_fast(message, sample, epoch_ms, message_type)
             if sample:
                 with self._fast_handler_lock:
                     handler = self._fast_handler

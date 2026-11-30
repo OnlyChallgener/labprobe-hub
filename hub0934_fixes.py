@@ -66,6 +66,7 @@ def canonical_watched_devices(
     online_devices: List[Dict[str, Any]],
     archive: Optional[Dict[str, Dict[str, Any]]] = None,
     state: Optional[Dict[str, Any]] = None,
+    previous: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Build watched cards from one canonical record per MAC.
 
@@ -74,8 +75,9 @@ def canonical_watched_devices(
     traffic, IPv6, signal, last-seen, or offline timestamps.
     """
     configured = hub.cfg_get("watched_devices", []) or []
-    devices_state = hub.load_json(hub.DEVICES_FILE, {})
-    previous = devices_state.get("watched", []) if isinstance(devices_state, dict) else []
+    if previous is None:
+        devices_state = hub.load_json(hub.DEVICES_FILE, {})
+        previous = devices_state.get("watched", []) if isinstance(devices_state, dict) else []
     previous_by_mac = _device_map(hub, previous if isinstance(previous, list) else [])
     archive = archive if archive is not None else hub.load_device_archive()
     state_doc = state if isinstance(state, dict) else hub.load_json(hub.STATE_FILE, {})
@@ -237,21 +239,14 @@ def install_hub0934_fixes(hub: Any) -> None:
     if getattr(hub, "HUB0934_FIXES_INSTALLED", False):
         return
 
-    original_build_sync_snapshot = hub.build_sync_snapshot
+    def build_watched_devices(
+        online: List[Dict[str, Any]],
+        archive: Optional[Dict[str, Dict[str, Any]]] = None,
+        state: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        return canonical_watched_devices(hub, online, archive=archive, state=state)
 
-    def build_sync_snapshot() -> Dict[str, Any]:
-        root = original_build_sync_snapshot()
-        devices = root.get("devices") if isinstance(root.get("devices"), dict) else {}
-        online = devices.get("online") if isinstance(devices.get("online"), list) else []
-        archive = hub.load_device_archive()
-        watched = canonical_watched_devices(hub, online, archive=archive, state=root.get("status"))
-        offline = hub.archived_offline_devices(online, archive, state=root.get("status"))
-        devices.update({"online": online, "offline": offline, "watched": watched})
-        root["devices"] = devices
-        return root
-
-    hub.build_sync_snapshot = build_sync_snapshot
-    hub.build_watched_devices = lambda online: canonical_watched_devices(hub, online)
+    hub.build_watched_devices = build_watched_devices
 
     def api_devices() -> Any:
         if not hub.check_read_token():

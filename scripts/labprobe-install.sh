@@ -370,7 +370,13 @@ INSTALL_STAGE="启动 Relay 与 Agent 服务"
 INSTALL_STAGE="等待 Relay 控制套接字"
 wait_for_relay || { show_stage_log /tmp/labprobe/service-start.log; rollback; }
 INSTALL_STAGE="校验 Hub 连通性"
-wait_for_hub || { show_stage_log /tmp/labprobe/install-test.log; rollback; }
+if [ -n "$COMMAND_ID" ]; then
+  # The Agent already fetched this command and installer from the Hub; a transient
+  # post-restart probe must not roll back an otherwise healthy upgrade.
+  "$BIN" test-hub --config "$CONFIG" >/tmp/labprobe/install-test.log 2>&1 || true
+else
+  wait_for_hub || { show_stage_log /tmp/labprobe/install-test.log; rollback; }
+fi
 if [ "$0" != "$INSTALL_DIR/labprobe-install.sh" ]; then
   INSTALL_STAGE="保存安装脚本"
   cp "$0" "$INSTALL_DIR/labprobe-install.sh" || rollback
